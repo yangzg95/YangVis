@@ -45,6 +45,10 @@ settings: Settings = get_settings()
 TASKS_PATH = "/contents/generations/tasks"
 IMAGES_PATH = "/images/generations"
 
+# 方舟素材库引用的前缀：``image_url.url`` 与 ``video_url.url`` 都吃 ``asset://<id>``，
+# 它既不是地址也不是文件，拼完就原样递上去。
+ASSET_URI_PREFIX = "asset://"
+
 # 一页只查一条，用于「地址 + 密钥」连通性探测：这是个只读接口，不产生任何抵扣。
 PROBE_PAGE_NUM = 1
 PROBE_PAGE_SIZE = 1
@@ -114,6 +118,20 @@ class TaskState:
     error_message: str = ""
     usage: Optional[dict] = None
     raw: Dict[str, Any] = field(default_factory=dict)
+
+
+def asset_uri(asset_id: str) -> str:
+    """素材库 id → 方舟认得的 ``asset://<id>`` 引用。
+
+    虚拟人像（过审的真人形象）走的是素材库而不是本地上传：Seedance 直接拒收含真人
+    面孔的输入图片，本地形象图在这条链路上没有任何入口。
+    """
+    return f"{ASSET_URI_PREFIX}{str(asset_id or '').strip()}"
+
+
+def is_asset_uri(value: str) -> bool:
+    """这个引用是素材库 id 还是本站磁盘上的文件？决定要不要读盘、拼 base64。"""
+    return str(value or "").startswith(ASSET_URI_PREFIX)
 
 
 def image_data_url(raw: bytes, mime: str) -> str:

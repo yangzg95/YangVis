@@ -79,7 +79,7 @@ from app.services.media import (
     VIDEO_GEN_MODES,
 )
 from app.services.media import jobs as media_jobs
-from app.services.media import store
+from app.services.media import ark, store
 from app.services.materials import KIND_IMAGE as MATERIAL_IMAGE
 from app.services.materials.service import MaterialService
 from app.services.materials.store import store_material
@@ -183,7 +183,10 @@ MAX_REFERENCE_IMAGES = 4
 
 
 def _merge_reference_images(*groups: Sequence[str]) -> List[str]:
-    """按入参顺序合并几组参考图 rel_path：保序去重，截断到参考图预算。
+    """按入参顺序合并几组参考图引用：保序去重，截断到参考图预算。
+
+    引用有两种形状——本站磁盘上的 ``rel_path`` 与方舟素材库的 ``asset://<id>``——它们
+    在这一层都只是字符串，去重与预算同一把尺子；分别的只有最后拼请求体时读不读盘。
 
     截断而不是报错：素材是用户逐镜挑的、角色是项目级选的，两边都合法，只是合计
     超了预算。静默丢图会让人以为素材没生效，所以截断要打日志、界面也要写明预算。
@@ -199,6 +202,17 @@ def _merge_reference_images(*groups: Sequence[str]) -> List[str]:
         )
         return merged[:MAX_REFERENCE_IMAGES]
     return merged
+
+
+def _video_reference_entry(ref: str) -> Dict[str, str]:
+    """一条参考图引用 → 作业请求体里的那个条目。
+
+    素材库引用不能落成 ``rel_path``：作业层会照着它去读盘，读不到就判「参考图路径
+    不合法」，而这张图本来就在方舟那边。两个键互斥，谁有值走谁。
+    """
+    if ark.is_asset_uri(ref):
+        return {"role": ROLE_REFERENCE_IMAGE, "asset_id": ref[len(ark.ASSET_URI_PREFIX) :]}
+    return {"role": ROLE_REFERENCE_IMAGE, "rel_path": ref}
 
 
 def _style_note(style: Dict[str, Any]) -> str:
@@ -339,12 +353,35 @@ class VideoService:
         return "\n".join(lines) + "\n\n"
 
     def _character_portraits(self, project: VideoProject) -> List[str]:
-        """项目角色组里仍存在的形象图 rel_path，按角色组顺序；缺失 id 自然跳过。"""
+        """项目角色组里仍存在的形象图 rel_path，按角色组顺序；缺失 id 自然跳过。
+
+        首帧作业只认这一份：图生图收真人参考图没问题，把素材 id 换进去反而会让首帧
+        画不出这张脸。
+        """
         ids = [str(item) for item in (project.character_ids or [])]
         if not ids:
             return []
         cast = self._characters().characters_for(ids)
         return [cast[ref].rel_path for ref in ids if ref in cast and cast[ref].rel_path]
+
+    def _character_references(self, project: VideoProject) -> List[str]:
+        """片段作业的角色参考：配了虚拟人像素材的角色出 ``asset://<id>``，其余出形象图。
+
+        Seedance 拒收含真人面孔的输入图片（``InputImageSensitiveContentDetected``），
+        过审的素材库人像那条路是唯一入口；两类引用在这一层都是「一张参考图」，合并、
+        去重与预算都按同一串处理，不需要分支。
+        """
+        ids = [str(item) for item in (project.character_ids or [])]
+        if not ids:
+            return []
+        cast = self._characters().characters_for(ids)
+        refs: List[str] = []
+        for ref in ids:
+            row = cast.get(ref)
+            if row is None:
+                continue
+            refs.append(ark.asset_uri(row.asset_id) if row.asset_id else str(row.rel_path or ""))
+        return [item for item in refs if item]
 
     # -- 模型门槛 -------------------------------------------------------------
 
@@ -947,8 +984,8 @@ class VideoService:
         )
         # 项目角色组的形象图只在「参考图生视频」档进请求体：首帧档喂的是本镜首帧
         # 产物（角色形象已经烤在首帧里，重复挂参考图会撞方舟「首帧禁混参考素材」
-        # 的 400），t2v 一档图都不给。
-        cast_paths = self._character_portraits(project)
+        # 的 400），t2v 一档图都不给。配了人像素材的角色在这一档换成 asset 引用。
+        cast_paths = self._character_references(project)
         # 素材库里只有图片类进得了请求体：视频素材那一档还没接（它同样要公网地址，
         # 与下面「参考上一版」走的是同一条路），镜头上只留一条已记录、暂未使用的引用。
         refs = {
@@ -985,7 +1022,10 @@ class VideoService:
             row.sort_order for row in picked if row.gen_mode == MODE_REFERENCE and not refs[row.id]
         ]
         if no_refs:
-            problems.append(f"第 {_shot_nums(no_refs)} 镜选了参考图生视频，但没挑图片素材")
+            problems.append(
+                f"第 {_shot_nums(no_refs)} 镜选了参考图生视频，但既没挑图片素材，"
+                "出场角色也没配人像素材"
+            )
         if reference_previous:
             no_clip = [
                 row.sort_order
@@ -1040,7 +1080,7 @@ class VideoService:
                     }
                 ]
             elif row.gen_mode == MODE_REFERENCE:
-                images = [{"role": ROLE_REFERENCE_IMAGE, "rel_path": path} for path in refs[row.id]]
+                images = [_video_reference_entry(path) for path in refs[row.id]]
             # 剩下的只有 t2v：一张图都不给，给了就把纯文生变成了图生视频。
             prompt = row.video_prompt
             if reference_previous:

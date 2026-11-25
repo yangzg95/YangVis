@@ -52,6 +52,9 @@
             <div v-if="item.features" class="character-line" :title="item.features">
               <span class="line-label">特色</span>{{ item.features }}
             </div>
+            <div v-if="item.asset_id" class="character-line" :title="item.asset_id">
+              <span class="line-label">素材</span>{{ item.asset_id }}
+            </div>
           </div>
           <div class="character-ops">
             <a-button size="small" type="link" @click="openEdit(item)">编辑</a-button>
@@ -188,6 +191,17 @@
             placeholder="一眼能认出的视觉特征：发型、体型、标志物"
           />
         </a-form-item>
+        <a-form-item label="人像素材 ID">
+          <a-input
+            v-model:value="editor.asset_id"
+            :maxlength="128"
+            placeholder="asset-20260720211757-qnrdr"
+          />
+          <div class="hint">
+            方舟「虚拟人像」素材 ID。视频模型拒收含真人面孔的输入图，配了它，这个角色的镜头
+            走素材参考生视频；留空则只用上面的形象图。
+          </div>
+        </a-form-item>
       </a-form>
     </a-modal>
 
@@ -319,6 +333,7 @@ const editor = reactive<{
   persona: string
   outfit: string
   features: string
+  asset_id: string
   file: File | null
   currentUrl: string
 }>({
@@ -329,6 +344,7 @@ const editor = reactive<{
   persona: '',
   outfit: '',
   features: '',
+  asset_id: '',
   file: null,
   currentUrl: '',
 })
@@ -501,6 +517,7 @@ function resetEditor() {
   editor.persona = ''
   editor.outfit = ''
   editor.features = ''
+  editor.asset_id = ''
   editor.file = null
   editor.currentUrl = ''
   genPrompt.value = ''
@@ -520,6 +537,7 @@ function openEdit(item: Character) {
   editor.persona = item.persona
   editor.outfit = item.outfit
   editor.features = item.features
+  editor.asset_id = item.asset_id
   editor.currentUrl = item.thumb_url || item.url
   previewUrl.value = editor.currentUrl
   editor.open = true
@@ -623,6 +641,7 @@ async function doSave() {
         persona: editor.persona,
         outfit: editor.outfit,
         features: editor.features,
+        asset_id: editor.asset_id.trim() || undefined,
       })
       message.success('已建立人物档案')
     } else {
@@ -632,6 +651,7 @@ async function doSave() {
         persona: editor.persona,
         outfit: editor.outfit,
         features: editor.features,
+        asset_id: editor.asset_id.trim(),
       })
       if (editor.file) {
         await charactersApi.replacePortrait(editor.id, editor.file)

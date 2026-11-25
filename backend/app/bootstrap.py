@@ -543,6 +543,17 @@ def _retire_project_assets(column_names) -> None:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE video_character ADD COLUMN deleted_at DATETIME NULL"))
         logger.info("added video_character.deleted_at")
+    # 方舟虚拟人像素材 id：存量角色没有素材，读到空串，渲染仍走形象图。
+    # 用 DEFAULT '' 而不是 NULL，是为了让「没填」与「列刚加上」在下游是同一个值。
+    if character_cols and "asset_id" not in character_cols:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE video_character "
+                    "ADD COLUMN asset_id VARCHAR(128) NOT NULL DEFAULT ''"
+                )
+            )
+        logger.info("added video_character.asset_id")
 
     # 尾帧链式渲染：视频作业成功时转存上游返回的 last_frame_url，供下一镜当首帧。
     media_cols = column_names("media_job")

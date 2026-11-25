@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 
 from app import bootstrap
@@ -262,6 +262,53 @@ def test_update_rejects_blank_name(db):
         _service(db).update(row.id, name="  ")
 
 
+# ---- 方舟虚拟人像素材 id ------------------------------------------------------
+
+ASSET = "asset-20260720211757-qnrdr"
+
+
+def test_asset_id_is_stored_bare_and_can_be_cleared(db):
+    stored = store_character_image(OWNER, PNG)
+    row = _service(db).create(
+        name="老林", persona="", outfit="", features="", stored=stored, asset_id=ASSET
+    )
+    assert row.asset_id == ASSET
+
+    # 粘成 asset:// 的写法收下裸 id；渲染侧才是拼前缀的地方。
+    with_uri = _service(db).update(row.id, asset_id=f"asset://{ASSET}")
+    assert with_uri.asset_id == ASSET
+    # 不给 = 不动；给空串 = 显式解绑，渲染退回形象图。
+    assert _service(db).update(row.id, name="老林（改）").asset_id == ASSET
+    assert _service(db).update(row.id, asset_id="").asset_id == ""
+
+
+def test_asset_id_rejects_shapes_render_cannot_use(db):
+    row = _character(db)
+    for bad in ("https://ark.cn-beijing.volces.com/x", "asset-2026-qnrdr", "随便写的名字"):
+        with pytest.raises(ValueError, match="形状不对"):
+            _service(db).update(row.id, asset_id=bad)
+    # 拒过一次不能把库里的原值改坏。
+    assert _service(db).get_character(row.id).asset_id == ""
+
+
+def test_migrate_adds_asset_id_to_existing_characters(db, engine):
+    """旧库补列：存量角色读到空串，服务层按「没配素材、渲染走形象图」处理。
+
+    只在 create_all 建好的表上删列再补，不整表重建——真实部署的库就是这个形状。
+    """
+    row = _character(db)
+    db.execute(text("ALTER TABLE video_character DROP COLUMN asset_id"))
+    db.commit()
+
+    bootstrap.migrate_schema()
+
+    columns = {column["name"] for column in inspect(engine).get_columns("video_character")}
+    assert "asset_id" in columns
+    bootstrap.migrate_schema()  # 幂等：列已在，第二次启动是空操作
+    db.expire_all()
+    assert db.get(VideoCharacter, row.id).asset_id == ""
+
+
 def test_replace_portrait_swaps_file_and_deletes_the_old_one(db, tmp_path):
     row = _character(db)
     old_rel = row.rel_path
@@ -405,8 +452,18 @@ def test_api_update_replace_and_delete(client):
         created = client.post(
             "/api/office/characters",
             files={"file": ("a.png", handle, "image/png")},
-            data={"name": "老周"},
+            data={"name": "老周", "asset_id": ASSET},
         ).json()["data"]
+    assert created["asset_id"] == ASSET
+
+    body = client.put(
+        f"/api/office/characters/{created['id']}", json={"asset_id": "not-an-asset"}
+    )
+    assert body.status_code == 400
+    body = client.put(
+        f"/api/office/characters/{created['id']}", json={"asset_id": ""}
+    ).json()
+    assert body["data"]["asset_id"] == ""
 
     body = client.put(
         f"/api/office/characters/{created['id']}",

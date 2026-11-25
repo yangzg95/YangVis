@@ -1203,6 +1203,10 @@ class VideoCharacter(Base):
     outfit: Mapped[str] = mapped_column(String(512), nullable=False, default="")
     # 外形特色：发型、体型、标志物等一眼能认出的视觉特征。
     features: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    # 火山方舟「虚拟人像」素材 id（形如 ``asset-20260720211757-qnrdr``，只存裸 id，
+    # ``asset://`` 前缀由渲染侧现拼）。Seedance 拒收含真人面孔的输入图，这类过审的
+    # 人像素材是唯一的替代通道；空串 = 没有素材，渲染仍走形象图。
+    asset_id: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     mime: Mapped[str] = mapped_column(String(64), nullable=False)
     size: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     rel_path: Mapped[str] = mapped_column(String(512), nullable=False)

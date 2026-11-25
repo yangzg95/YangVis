@@ -1,13 +1,15 @@
 # 人物库（角色档案 + 形象图，接入短视频脚本与渲染）
 
-人物库是账号级的角色管理：每个角色有名字、人设、衣着、外形特色和一张专属形象图。
+人物库是账号级的角色管理：每个角色有名字、人设、衣着、外形特色、一张专属形象图，
+外加一个可选的**方舟虚拟人像素材 ID**（`asset_id`）。
 短视频通过**项目角色组**（`video_project.character_ids`，上限 3 个）认领角色，在两个
 环节复用：
 
 1. **脚本生成**——角色的文字档案拼成提示词段落，喂给内置流程
    `video-script-generation` 的策划师与分镜师两步，创作卡、分镜和台词围绕固定角色展开；
 2. **视频渲染**——角色形象图自动作为参考图注入首帧作业与「参考图生视频」作业，
-   保住跨镜头的人脸与衣着一致性。
+   保住跨镜头的人脸与衣着一致性；角色配了 `asset_id` 时，片段作业的这一格换成
+   `asset://<id>` 素材引用（见下面的「真人面孔与素材库引用」）。
 
 与素材库（`material_asset`）的分工：素材是无结构的图/视频文件，角色是**带档案的
 人物**。两者都是账号级资产、按 `characters/<owner_id>/`、`materials/<owner_id>/`
@@ -18,7 +20,9 @@
 - **人物库页签（短视频页 `/office/videos?tab=characters`）**：人物库与素材库已并入
   短视频页的页签，旧路径 `/office/characters` 重定向过来；卡片网格展示形象图与三段档案，卡片角标显示
   「N 项目在用」（0 不显示）；新建/编辑共用一个弹窗（图片 + 角色名必填，人设/衣着/
-  特色可空，各 512 字）。形象图只收图片（PNG/JPEG/GIF/WebP/BMP），视频与识别不出的
+  特色可空，各 512 字；「人像素材 ID」可空，填了必须是方舟的裸 id（`asset-<14 位时间>-<5 位随机>`，
+  粘成 `asset://…` 会去掉前缀收下，形状不对当场 400——一个拼不进请求体的 id 活到渲染那一刻
+  只会白烧抵扣）。形象图只收图片（PNG/JPEG/GIF/WebP/BMP），视频与识别不出的
   内容在写盘前拒绝。编辑只改文字时不重传图片；换图走独立接口，旧图 best-effort 删除。
 - **AI 生成三视图形象**：建档/编辑弹窗的形象图区除上传外，还可以让默认「图片」模型
   同步生成一张**正面/侧面/背面三视角合一**的设定图（character turnaround sheet，2K 档），
@@ -47,7 +51,7 @@
   可选，建好就地勾选，不用跳去人物库页签再回来重选；完整档案的维护仍归人物库页签。
   提示文案写明两件事：下一次「重新生成脚本」才带新档案；形象图在渲染时自动注入。
 - **渲染注入规则**：首帧作业的参考图 = 角色形象图（在前）+ 该镜图片素材，合计超过
-  4 张时保角色、截素材（截断写日志）；片段作业只有「参考图生视频」档注入角色图，
+  4 张时保角色、截素材（截断写日志，素材引用同样占预算名额）；片段作业只有「参考图生视频」档注入角色图，
   首帧档只喂本镜首帧产物（角色形象已烤进首帧，混挂参考图会撞方舟
   「首帧禁混参考素材」的 400），纯文生（t2v）不给任何图。
 
@@ -94,17 +98,37 @@
 上限同口径，合并后共用一份预算（`MAX_REFERENCE_IMAGES = 4`）。人脸/穿搭一致性是
 选角色的首要目的，场景素材可以让步，所以截断时角色图优先保留。
 
+### 真人面孔为什么要单独存一个 asset_id
+
+Seedance 2.5/2.0 系列对输入图片与视频做真人面孔审核，命中就报
+`InputImageSensitiveContentDetected.PrivacyInformation`——写实风格的角色形象图与由它
+生成的首帧都在拒绝范围内，而这不是重试能解决的问题。官方给的唯一通路是素材库：先在
+方舟侧把过审的人像登记成素材（`CreateAsset`，状态 `Active`），请求体里用
+`content[].image_url.url = "asset://<id>"` 挂成 `reference_image`。
+
+所以库里存的是**裸 id 而不是 `asset://` 整串**（与形象图存 `rel_path`、URL 现拼同一
+取舍：前缀是方舟的入参形状，不是本站的事实），也**不折算成一条素材库条目**——素材库的
+行代表本站磁盘上的一个文件，而这个人像文件根本不在本站盘上，硬套只会在删除与容量统计
+里多一条永远点不开的记录。
+
+### 为什么只在「参考图生视频」档生效
+
+方舟的三档互斥：`first_frame`/`last_frame` 与 `reference_image` 不能混挂（混了直接
+400）。首帧档喂的是本镜首帧产物，那条链路上没有任何位置能放素材引用；所以配了素材 id
+的角色要用上它，这一镜得走参考图档。首帧作业本身不受影响——图生图模型收真人参考图，
+换掉反而画不出这张脸。
+
 ## 实现结构
 
 | 位置 | 职责 |
 | --- | --- |
-| `backend/app/models/entities.py` `VideoCharacter` | 表 `video_character`：name/persona/outfit/features + 形象图 rel_path/mime/size；`VideoProject.character_ids` JSON 列存项目角色组 |
+| `backend/app/models/entities.py` `VideoCharacter` | 表 `video_character`：name/persona/outfit/features + `asset_id`（方舟虚拟人像素材裸 id，空串=没配）+ 形象图 rel_path/mime/size；`VideoProject.character_ids` JSON 列存项目角色组 |
 | `backend/app/services/characters/store.py` | 形象图落盘（`characters/<owner_id>/<随机 id>.<ext>`，只收图片、魔数判型、320px WebP 缩略图） |
 | `backend/app/services/characters/prompts.py` | 三视图提示词模板 `build_turnaround_prompt(description, has_reference=...)`：参考图/文生图两套开场（前者钉「与参考图同一个人」、描述可空）共用同一份硬性要求（三视角、纯色背景、无文字水印） |
 | `backend/app/services/characters/service.py` | `CharacterService`：owner 收敛的列表/搜索/CRUD、配额闸门（只算正常行）、`characters_for` 批量解析（含回收期内行）、`usage`/`project_usage_map` 引用反查、`remove` 软删、`restore_many`/`purge_expired`/`list_trash`/`trash_count` 回收站 |
 | `backend/app/services/media/store.py` | 路径守卫 `_ROOTS` 增加 `characters` 根；`resolve_url`/`delete_blob`（连带删缩略图）对新树直接生效 |
 | `backend/app/routers/characters.py` | `/office/characters` 一组接口；multipart 建档/换图、列表带项目引用数与回收站角标、`GET /trash` 与 `POST /batch-restore`；`POST /portrait-preview` 同步 AI 三视图（multipart：可选参考图经 `ark.image_data_url` 内联走图生图、可选描述，二者至少一个；默认图片模型 + `ark.generate_image`/`download`，二进制 no-store 回传，入口与产物各做一次 `sniff_media` 验型） |
-| `backend/app/services/videos/service.py` | `_normalize_character_ids`（写入侧校验）、`_characters_note`（档案段落）、`_character_portraits`（形象图路径）、`_merge_reference_images`（预算合并）；接入 create/update、`_start_script_run`、`render_frames`、`render_clips`、`to_detail` |
+| `backend/app/services/videos/service.py` | `_normalize_character_ids`（写入侧校验）、`_characters_note`（档案段落）、`_character_portraits`（形象图路径，首帧作业用）、`_character_references`（片段作业用：有 `asset_id` 的出 `asset://<id>`，其余出形象图）、`_merge_reference_images`（预算合并）、`_video_reference_entry`（引用 → 请求体条目，素材落 `asset_id` 键）；接入 create/update、`_start_script_run`、`render_frames`、`render_clips`、`to_detail` |
 | `backend/app/services/workflows/builtin.py` | `video-script-generation` 新增可选输入 `characters_note`，两步 prompt 都插 `{{characters_note}}`；启动 seed 自动刷新 |
 | `backend/app/bootstrap.py` | 旧库幂等补列 `video_project.character_ids JSON NULL` 与 `video_character.deleted_at DATETIME NULL`；新表随 `create_all` 建 |
 | `frontend/src/api/characters.ts` | `charactersApi` 与 `MAX_CHARACTERS_PER_PROJECT`，含 `trash`/`restore`/`portraitPreview`（multipart 带可选参考图、blob 响应，失败体用 `blobErrorMessage` 拆） |
@@ -118,9 +142,9 @@
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/office/characters?q=&limit=&offset=` | 角色列表，`q` 只搜名字；每条带 `project_count`，响应带回收站 `trash_count`/`trash_ttl_seconds` |
-| POST | `/office/characters` | multipart 建档：`file` + `name`（必填）+ persona/outfit/features；非图片或空名走 `code=-1` 业务拒绝 |
+| POST | `/office/characters` | multipart 建档：`file` + `name`（必填）+ persona/outfit/features/asset_id；非图片、空名或素材 id 形状不对走 `code=-1` 业务拒绝 |
 | POST | `/office/characters/portrait-preview` | AI 三视图，multipart：可选 `file`（参考图，只收图片、10MB 闸门）+ 可选 `prompt`（≤1000 字），二者至少一个；带图走图生图、不带走文生图，同步返回图片二进制（`no-store`）；无图片模型/未测通/两依据皆空/参考图非图片或超限/上游错误/产物非图片均 400 |
-| PUT | `/office/characters/{id}` | 改文字档案，全可选；name 给了不能是空白，他人/不存在为 404 |
+| PUT | `/office/characters/{id}` | 改文字档案，全可选；name 给了不能是空白，`asset_id` 给空串是显式解绑、形状不对为 400，他人/不存在为 404 |
 | PUT | `/office/characters/{id}/portrait` | multipart 换形象图，旧图 best-effort 删 |
 | POST | `/office/characters/usage` | 批量查引用：每个角色被哪些项目选进角色组 |
 | DELETE | `/office/characters/{id}` | 移进回收期，回执带 `references`（仍引用它的项目数，仅提示） |

@@ -211,6 +211,11 @@ def build_video_content(request: Dict[str, Any]) -> List[dict]:
 
     ``images`` 这个键同时装图片与视频条目，靠 ``role`` 分流：键名是历史形状，库里
     可能还躺着按它入队的作业，改不得。
+
+    图片条目有两种来源，落库时各留一个键、互斥：``rel_path`` 是本站磁盘上的产物，
+    按传输档转 base64 或公网地址；``asset_id`` 是方舟素材库里的虚拟人像，它不在本站
+    盘上，拼成 ``asset://<id>`` 原样递过去——含真人面孔的形象图只有这条路进得了
+    Seedance（见 :func:`app.services.media.ark.asset_uri`）。
     """
     images: List[Tuple[str, str]] = []
     videos: List[Tuple[str, str]] = []
@@ -219,10 +224,13 @@ def build_video_content(request: Dict[str, Any]) -> List[dict]:
             continue
         role = _ROLE_BY_NAME.get(str(item.get("role") or ""))
         rel_path = str(item.get("rel_path") or "")
-        if role is None or not rel_path:
-            logger.warning("media job image entry skipped, bad role or rel_path: %r", item)
+        asset_id = str(item.get("asset_id") or "").strip()
+        if role is None or (not rel_path and not asset_id):
+            logger.warning("media job image entry skipped, bad role or reference: %r", item)
             continue
-        if role == ROLE_REFERENCE_VIDEO:
+        if asset_id:
+            images.append((role, ark.asset_uri(asset_id)))
+        elif role == ROLE_REFERENCE_VIDEO:
             videos.append((role, to_ark_video_url(rel_path)))
         else:
             images.append((role, to_ark_image_url(rel_path)))

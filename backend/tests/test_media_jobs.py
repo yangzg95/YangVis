@@ -35,6 +35,7 @@ from app.services.media import (
     KIND_IMAGE,
     KIND_VIDEO,
     ROLE_FIRST_FRAME,
+    ROLE_REFERENCE_IMAGE,
     ROLE_REFERENCE_VIDEO,
 )
 from app.services.media import ark, jobs
@@ -512,6 +513,31 @@ def test_video_content_keeps_the_roles(db, monkeypatch):
         "video_url": {"url": f"https://cdn.example.com/uploads/{clip.rel_path}"},
         "role": ROLE_REFERENCE_VIDEO,
     }
+
+
+def test_video_content_passes_asset_references_through_verbatim(db):
+    """素材库人像不进磁盘那条路：请求体里就是 ``asset://<id>``，一个字节都不读。
+
+    这条引用在本站盘上不存在，走 ``rel_path`` 会被判「参考图路径不合法」，而方舟那边
+    本来就有这张图。
+    """
+    request = {
+        "project_id": 7,
+        "prompt": "动起来",
+        "images": [
+            {"role": ROLE_REFERENCE_IMAGE, "asset_id": "asset-20260720211757-qnrdr"},
+            {"role": ROLE_REFERENCE_IMAGE, "asset_id": "  "},
+        ],
+    }
+
+    content = jobs.build_video_content(request)
+
+    assert content[1] == {
+        "type": "image_url",
+        "image_url": {"url": "asset://asset-20260720211757-qnrdr"},
+        "role": ROLE_REFERENCE_IMAGE,
+    }
+    assert len(content) == 2, "空 asset_id 与空 rel_path 同一档处理：丢掉，不拼出半个 asset://"
 
 
 def test_reference_video_without_a_public_base_is_refused(db):

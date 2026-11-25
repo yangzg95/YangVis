@@ -25,6 +25,11 @@ export interface Character {
   outfit: string
   /** 外形特色：发型、体型、标志物等视觉特征。 */
   features: string
+  /**
+   * 方舟「虚拟人像」素材的裸 id（asset-...），空串 = 没配。Seedance 拒收含真人面孔的
+   * 输入图，过审的素材 id 是保住这张脸的替代通道；``asset://`` 前缀由后端在渲染时拼。
+   */
+  asset_id: string
   mime: string
   size: number
   /** 站内可浏览地址；文件被挪走时为空串，按「形象图已丢失」呈现。 */
@@ -52,6 +57,7 @@ export interface CharacterTrashItem {
   persona: string
   outfit: string
   features: string
+  asset_id: string
   mime: string
   size: number
   url: string
@@ -73,6 +79,8 @@ export interface CharacterFormPayload {
   persona?: string
   outfit?: string
   features?: string
+  /** 人像素材 id；建档时空着即可，后面在编辑里补。 */
+  asset_id?: string
 }
 
 export interface CharacterUsageProject {
@@ -103,6 +111,7 @@ export const charactersApi = {
     if (form.persona) fd.append('persona', form.persona)
     if (form.outfit) fd.append('outfit', form.outfit)
     if (form.features) fd.append('features', form.features)
+    if (form.asset_id) fd.append('asset_id', form.asset_id)
     return request<Character>({
       url: '/office/characters',
       method: 'POST',

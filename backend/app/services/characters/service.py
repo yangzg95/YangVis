@@ -15,6 +15,7 @@ id 与打错的 id 不该给出两种答案。
 from __future__ import annotations
 
 import logging
+import re
 from datetime import timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -41,11 +42,33 @@ _LIKE_ESCAPE = str.maketrans({"/": "//", "%": "/%", "_": "/_"})
 # 文本字段的落库上限，与 entities.VideoCharacter 的列宽对齐。
 _NAME_MAX = 64
 _TEXT_MAX = 512
+_ASSET_ID_MAX = 128
+
+# 方舟素材 id 的形状（``asset-20260720211757-qnrdr``）；界面与用户手填都容易顺手粘成
+# ``asset://asset-...`` 或整条 URL，前者去前缀收下，后者必须当场拒——一个拼不进
+# 请求体的 id 存进库，要等到渲染白烧抵扣才暴露。
+_ARK_ASSET_ID = re.compile(r"^asset-[0-9]{14}-[a-z0-9]{5}$")
 
 
 def _clean_text(value: Any, limit: int = _TEXT_MAX) -> str:
     """None/空白归一成空串，再按列宽截断。"""
     return str(value or "").strip()[:limit]
+
+
+def _clean_asset_id(value: Any) -> str:
+    """归一化方舟虚拟人像素材 id：空 → 空串，``asset://`` 前缀去掉，形状不对就拒。"""
+    raw = str(value or "").strip()
+    if raw.startswith("asset://"):
+        raw = raw[len("asset://") :].strip()
+    if not raw:
+        return ""
+    if len(raw) > _ASSET_ID_MAX:
+        raise ValueError("人像素材 id 过长，请检查是不是粘成了整条链接")
+    if not _ARK_ASSET_ID.match(raw):
+        raise ValueError(
+            "人像素材 id 形状不对：应为 asset-<14 位时间>-<5 位随机>，只填 id 本身"
+        )
+    return raw
 
 
 class CharacterService:
@@ -193,11 +216,13 @@ class CharacterService:
         outfit: str,
         features: str,
         stored: StoredCharacterImage,
+        asset_id: str = "",
     ) -> VideoCharacter:
         """登记一个带形象图的角色；超条数闸门拒绝，文件由调用方负责删。"""
         clean_name = str(name or "").strip()
         if not clean_name:
             raise ValueError("人物名称不能为空")
+        asset = _clean_asset_id(asset_id)
         count = int(
             self._db.scalar(
                 select(func.count(VideoCharacter.id)).where(
@@ -218,6 +243,7 @@ class CharacterService:
             persona=_clean_text(persona),
             outfit=_clean_text(outfit),
             features=_clean_text(features),
+            asset_id=asset,
             mime=stored.mime,
             size=stored.size,
             rel_path=stored.rel_path,
@@ -235,7 +261,11 @@ class CharacterService:
         return row
 
     def update(self, character_id: int, **fields: Any) -> VideoCharacter:
-        """改文字档案；``name`` 给了就不能是空白，没给的字段保持原样。"""
+        """改文字档案；``name`` 给了就不能是空白，没给的字段保持原样。
+
+        ``asset_id`` 是唯一带形状校验的一项：空串是显式解绑（渲染退回形象图那条路），
+        粘错的整条 URL 当场拒，不能让它活到渲染那一刻。
+        """
         row = self.get_character(character_id)
         if fields.get("name") is not None:
             clean_name = str(fields["name"]).strip()
@@ -248,6 +278,8 @@ class CharacterService:
             row.outfit = _clean_text(fields["outfit"])
         if fields.get("features") is not None:
             row.features = _clean_text(fields["features"])
+        if fields.get("asset_id") is not None:
+            row.asset_id = _clean_asset_id(fields["asset_id"])
         self._db.commit()
         self._db.refresh(row)
         logger.info("character updated: id=%s owner=%s name=%r", row.id, self._owner_id, row.name)

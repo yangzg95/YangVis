@@ -83,6 +83,7 @@ def _out(row, project_count: int = 0) -> CharacterOut:
         persona=row.persona or "",
         outfit=row.outfit or "",
         features=row.features or "",
+        asset_id=row.asset_id or "",
         mime=row.mime or "",
         size=row.size or 0,
         # URL 由 rel_path 现拼：文件被手工挪走时给空串，界面按「形象图已丢失」处理。
@@ -164,6 +165,7 @@ async def create_character(
     persona: str = Form(default=""),
     outfit: str = Form(default=""),
     features: str = Form(default=""),
+    asset_id: str = Form(default=""),
     service: CharacterService = Depends(get_service),
 ) -> APIResponse[CharacterOut]:
     """建档：multipart 一次收形象图与文字档案，魔数判型在写盘之前。"""
@@ -184,7 +186,8 @@ async def create_character(
 
     try:
         row = service.create(
-            name=name, persona=persona, outfit=outfit, features=features, stored=stored
+            name=name, persona=persona, outfit=outfit, features=features, stored=stored,
+            asset_id=asset_id,
         )
     except ValueError as exc:
         # 落库没成功的话，刚写下的文件就是孤儿，顺手清掉。
@@ -299,7 +302,7 @@ def update_character(
     body: CharacterUpdateIn,
     service: CharacterService = Depends(get_service),
 ) -> APIResponse[CharacterOut]:
-    """改文字档案（人设/衣着/特色/名字），不动形象图。"""
+    """改文字档案（人设/衣着/特色/名字/人像素材 id），不动形象图。"""
     try:
         row = service.update(
             character_id,
@@ -307,6 +310,7 @@ def update_character(
             persona=body.persona,
             outfit=body.outfit,
             features=body.features,
+            asset_id=body.asset_id,
         )
     except LookupError as exc:
         raise _not_found(exc) from exc

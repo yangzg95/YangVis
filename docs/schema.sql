@@ -756,6 +756,7 @@ CREATE TABLE IF NOT EXISTS video_character (
   persona    VARCHAR(512) NOT NULL DEFAULT '' COMMENT '人设：身份、性格、背景、说话方式',
   outfit     VARCHAR(512) NOT NULL DEFAULT '' COMMENT '衣着：固定穿搭，渲染一致性主要靠它和形象图',
   features   VARCHAR(512) NOT NULL DEFAULT '' COMMENT '外形特色：发型、体型、标志物等视觉特征',
+  asset_id   VARCHAR(128) NOT NULL DEFAULT '' COMMENT '方舟虚拟人像素材裸 id（asset-...）；空串 = 没有素材，渲染走形象图。asset:// 前缀由渲染侧现拼',
   mime       VARCHAR(64)  NOT NULL COMMENT '形象图的 MIME，只收图片，视频在写入前就被拒',
   size       BIGINT       NOT NULL DEFAULT 0,
   rel_path   VARCHAR(512) NOT NULL COMMENT '相对 UPLOAD_MEDIA_DIR 的 characters/<owner_id>/<随机 id>.<扩展名>',

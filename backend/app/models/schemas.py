@@ -3268,6 +3268,9 @@ class CharacterOut(BaseModel):
 
     ``url`` / ``thumb_url`` 都由 ``rel_path`` 现拼（不入库）：拼不出给空串，界面
     按「形象图已丢失」处理而不是塞一个会 404 的地址。
+
+    ``asset_id`` 是方舟虚拟人像素材的裸 id（空串 = 没配），渲染时拼成 ``asset://``
+    走参考生视频；Seedance 不吃含真人面孔的输入图，形象图那条路只能供首帧。
     """
 
     id: int
@@ -3275,6 +3278,7 @@ class CharacterOut(BaseModel):
     persona: str = ""
     outfit: str = ""
     features: str = ""
+    asset_id: str = ""
     mime: str = ""
     size: int = 0
     url: str = ""
@@ -3303,6 +3307,7 @@ class CharacterTrashItemOut(BaseModel):
     persona: str = ""
     outfit: str = ""
     features: str = ""
+    asset_id: str = ""
     mime: str = ""
     size: int = 0
     url: str = ""
@@ -3327,6 +3332,8 @@ class CharacterUpdateIn(BaseModel):
     persona: Optional[str] = Field(default=None, max_length=512)
     outfit: Optional[str] = Field(default=None, max_length=512)
     features: Optional[str] = Field(default=None, max_length=512)
+    # 方舟虚拟人像素材 id：给空串是显式解绑，不给则保持原样。
+    asset_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class CharacterIdsIn(BaseModel):

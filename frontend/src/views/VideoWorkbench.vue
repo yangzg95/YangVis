@@ -1301,7 +1301,9 @@ const GEN_MODE_HINTS: Record<VideoGenMode, string> = {
   t2v: '直接从提示词生成视频，不需要首帧——画面一致性强依赖参考图时不建议选它。',
   first_last_frame:
     '给定首尾两帧，中间由模型补。这一档还没开：尾帧要另起一条产物链路，选了会在入队时被拒。',
-  reference: '用参考图当主体，模型按参考图里的形象生成：人物一致性靠这一档。只认图片类素材。',
+  reference:
+    '用参考图当主体，模型按参考图里的形象生成：人物一致性靠这一档。吃图片类素材与出场角色的形象图；' +
+    '角色配了「人像素材 ID」时用它进模型（视频模型拒收含真人面孔的输入图），此时本镜不必出首帧。',
 }
 const RATIO_OPTIONS = [
   { value: 'adaptive', label: '自适应' },
@@ -2737,9 +2739,20 @@ function genModeLabel(mode: VideoGenMode): string {
   return GEN_MODE_OPTIONS.find((item) => item.value === mode)?.label || mode
 }
 
-/** 参考图档只认图片类素材：视频素材要公网地址，进不了 base64 那一档。 */
+/**
+ * 参考图档可用的参考图数：出场角色各一张（配了人像素材的走素材、否则走形象图），
+ * 加本镜挑的图片类素材。视频类素材要公网地址，进不了 base64 那一档，不计。
+ * 与服务端 ``render_clips`` 的判定同口径，别把「角色已经能当参考」的镜头误标成缺参考。
+ */
 function imageRefCount(shot: VideoShot): number {
-  return shot.material_ids.filter((id) => materialById.value.get(id)?.kind === 'image').length
+  const cast = castIds.value.filter((id) => {
+    const row = characterById.value.get(id)
+    return !!row && !!(row.asset_id || row.url)
+  }).length
+  const materials = shot.material_ids.filter(
+    (id) => materialById.value.get(id)?.kind === 'image',
+  ).length
+  return cast + materials
 }
 
 /**
@@ -2752,7 +2765,7 @@ function clipProblem(shot?: VideoShot): string {
   if (!shot.video_prompt.trim()) return '缺运动提示词'
   if (shot.gen_mode === 'first_frame' && !referencePrevious.value && !frameUrlOf(shot))
     return '首帧还没出图'
-  if (shot.gen_mode === 'reference' && !imageRefCount(shot)) return '没挑图片素材'
+  if (shot.gen_mode === 'reference' && !imageRefCount(shot)) return '没有可用的参考图'
   if (referencePrevious.value && !clipUrlOf(shot)) return '没有上一版可参考'
   return ''
 }

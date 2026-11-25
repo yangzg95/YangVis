@@ -275,7 +275,7 @@ def _material(db, name: str = "主角形象.png", raw: bytes = PNG, owner_id: in
     return MaterialService(db, owner_id).add(store_material(owner_id, raw), name)
 
 
-def _character(db, name: str = "林小夏", owner_id: int = OWNER):
+def _character(db, name: str = "林小夏", owner_id: int = OWNER, asset_id: str = ""):
     """人物库里的一个真实角色：走形象图落盘与建档，而不是手搓数据库行。"""
     stored = store_character_image(owner_id, PNG)
     return CharacterService(db, owner_id).create(
@@ -284,6 +284,7 @@ def _character(db, name: str = "林小夏", owner_id: int = OWNER):
         outfit="米白色西装外套、牛仔裤",
         features="齐肩短发、圆框眼镜",
         stored=stored,
+        asset_id=asset_id,
     )
 
 
@@ -1517,6 +1518,59 @@ def test_render_clips_reference_mode_uses_character_portraits(db):
         {"role": ROLE_REFERENCE_IMAGE, "rel_path": character.rel_path},
         {"role": ROLE_REFERENCE_IMAGE, "rel_path": image.rel_path},
     ]
+
+
+def test_render_clips_reference_mode_uses_character_asset_id(db):
+    """角色配了人像素材：参考图挂 ``asset_id``，不再挂形象图。
+
+    视频模型拒收含真人面孔的输入图片，素材库那条路是唯一能进请求体的；这条引用不在
+    本站磁盘上，所以落的是 ``asset_id`` 键而不是 ``rel_path``。
+    """
+    character = _character(db, "老林", asset_id="asset-20260720211757-qnrdr")
+    project = _project(db, character_ids=[str(character.id)])
+    service = _service(db)
+    _video_model(db)
+    image = _material(db)
+    service.save_shots(
+        project.id,
+        [_shot({"gen_mode": MODE_REFERENCE, "material_ids": [str(image.id)]})],
+    )
+
+    request = service.render_clips(project.id, [])[0].request
+    assert request["images"] == [
+        {"role": ROLE_REFERENCE_IMAGE, "asset_id": "asset-20260720211757-qnrdr"},
+        {"role": ROLE_REFERENCE_IMAGE, "rel_path": image.rel_path},
+    ]
+
+    # 只有素材、一镜素材都没挑：也算有了参考图，不该被整批拒掉。
+    service.save_shots(project.id, [_shot({"gen_mode": MODE_REFERENCE, "material_ids": []})])
+    request = service.render_clips(project.id, [])[0].request
+    assert request["images"] == [
+        {"role": ROLE_REFERENCE_IMAGE, "asset_id": "asset-20260720211757-qnrdr"}
+    ]
+
+
+def test_character_asset_id_stays_out_of_frame_jobs_and_first_frame_mode(db):
+    """素材 id 只换片段档的参考图：首帧作业仍用形象图，首帧档也绝不混参考素材。"""
+    character = _character(db, "老林", asset_id="asset-20260720211757-qnrdr")
+    project = _project(db, character_ids=[str(character.id)])
+    service = _service(db)
+    _image_model(db)
+    service.save_shots(project.id, [_shot({})])
+
+    frames = service.render_frames(project.id, [])
+    assert frames[0].request["images"] == [character.rel_path], "图生图收真人参考图，不必换素材"
+
+    for job in frames:
+        job.status = JOB_SUCCEEDED
+        job.rel_path = media_store.store_blob(project.id, PNG).rel_path
+    db.commit()
+    _video_model(db)
+
+    request = service.render_clips(project.id, [])[0].request
+    assert request["images"] == [
+        {"role": ROLE_FIRST_FRAME, "rel_path": job.rel_path}
+    ], "首帧档喂的还是首帧产物，素材 id 不往里插"
 
 
 def test_render_clips_first_frame_mode_never_mixes_portraits(db):
