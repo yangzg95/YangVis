@@ -78,6 +78,22 @@ if not isinstance(_log_level, int):
     _log_level = logging.INFO
 logging.basicConfig(level=_log_level, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
+# FastMCP 的 streamable-http session manager 只在子应用 lifespan 里创建 task
+# group，而 Starlette 的 Mount 不会执行子应用 lifespan；由父应用代为进入，
+# 否则所有通过鉴权的 MCP 请求都会 500（Task group is not initialized）。
+# 真正的子应用在下方 build_mcp_app() 之后赋值，这里按调用时解析。
+_mcp_sub_app = None
+
+
+@contextlib.asynccontextmanager
+async def _mcp_lifespan() -> AsyncIterator[None]:
+    if _mcp_sub_app is None:
+        yield
+        return
+    async with _mcp_sub_app.router.lifespan_context(_mcp_sub_app):
+        yield
+
+
 # 启动与关停挂在 lifespan 上；`@app.on_event` 是 FastAPI 已经弃用的旧写法。
 # 这个函数必须定义在 FastAPI(...) 之前——lifespan 是构造参数，不是装饰器。
 @contextlib.asynccontextmanager
@@ -129,7 +145,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         )
     logger.info("yangvis backend started on port %s", settings.PORT)
     try:
-        yield
+        async with _mcp_lifespan():
+            yield
     finally:
         unbind_notify_loop(notify_loop)
         app_stream.close_all()
@@ -287,9 +304,10 @@ app.include_router(ai_gateway_openai.router)
 # 子应用内部的 streamable-http 路由是 /mcp，完整端点为 /api/mcp-integration/mcp。
 from app.services.mcp_integration import build_mcp_app  # noqa: E402
 
-_mcp_app = build_mcp_app()
-if _mcp_app is not None:
-    app.mount(f"{API_PREFIX}/mcp-integration", _mcp_app, name="mcp-integration")
+_mcp_mount = build_mcp_app()
+if _mcp_mount is not None:
+    _mcp_asgi, _mcp_sub_app = _mcp_mount
+    app.mount(f"{API_PREFIX}/mcp-integration", _mcp_asgi, name="mcp-integration")
     logger.info("mcp integration mounted at %s/mcp", f"{API_PREFIX}/mcp-integration")
 
 

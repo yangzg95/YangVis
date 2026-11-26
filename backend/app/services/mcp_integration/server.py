@@ -15,6 +15,7 @@ from typing import List, Optional
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.applications import Starlette
 
 from app.config import Settings, get_settings
 from app.database import SessionLocal
@@ -58,8 +59,16 @@ yangvis 短视频分镜工具集，所有工具以服务端绑定的固定账号
 即删除，调用前可先 get_storyboard 回读。"""
 
 
-def build_mcp_app(settings: Optional[Settings] = None):
-    """按配置构建 MCP ASGI 应用；未启用或绑定账号无效时返回 ``None``（不挂载）。"""
+def build_mcp_app(
+    settings: Optional[Settings] = None,
+) -> Optional[tuple[StaticBearerAuth, Starlette]]:
+    """按配置构建 MCP ASGI 应用；未启用或绑定账号无效时返回 ``None``（不挂载）。
+
+    返回 ``(对外 ASGI 应用, FastMCP 子应用)``：StreamableHTTP 的 session
+    manager 只在子应用自己的 lifespan 里创建 task group，而 Starlette 的
+    ``Mount`` 不会执行子应用 lifespan，必须由父应用代为进入，否则每个请求
+    都会抛 ``RuntimeError: Task group is not initialized`` 并变成 500。
+    """
     settings = settings or get_settings()
     token = settings.MCP_SERVER_TOKEN.strip()
     if not token:
@@ -149,4 +158,5 @@ def build_mcp_app(settings: Optional[Settings] = None):
             )
         )
 
-    return StaticBearerAuth(mcp.streamable_http_app(), token)
+    sub_app = mcp.streamable_http_app()
+    return StaticBearerAuth(sub_app, token), sub_app

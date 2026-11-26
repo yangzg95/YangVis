@@ -9,10 +9,12 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
@@ -234,14 +236,13 @@ def test_full_protocol_initialize_list_and_call(monkeypatch, maker):
     )
     app = build_mcp_app(fake_settings)
     assert app is not None
+    auth_app, _sub_app = app
 
     from starlette.testclient import TestClient
 
     # 进 with 让 lifespan 跑起来：streamable-http 的 session manager 要在
     # lifespan 里初始化 task group，裸 TestClient 打 /mcp 会报未初始化。
-    # 进 with 让 lifespan 跑起来：streamable-http 的 session manager 要在
-    # lifespan 里初始化 task group，裸 TestClient 打 /mcp 会报未初始化。
-    with TestClient(app) as client:
+    with TestClient(auth_app) as client:
         headers = {
             "Authorization": f"Bearer {TOKEN}",
             "Accept": "application/json, text/event-stream",
@@ -306,3 +307,49 @@ def test_full_protocol_initialize_list_and_call(monkeypatch, maker):
             "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         )
         assert denied.status_code == 401
+
+
+def test_mounted_under_parent_app_serves_requests(monkeypatch, maker):
+    """线上挂法是 app.mount；Starlette 不跑 Mount 子应用 lifespan，
+    父应用必须代为进入，否则请求一律 500（Task group is not initialized）。"""
+    monkeypatch.setattr("app.services.mcp_integration.server.SessionLocal", maker)
+    fake_settings = SimpleNamespace(
+        MCP_SERVER_TOKEN=TOKEN,
+        MCP_SERVER_OWNER_ID=OWNER,
+        MCP_SERVER_ALLOWED_HOSTS="testserver",
+    )
+    built = build_mcp_app(fake_settings)
+    assert built is not None
+    auth_app, sub_app = built
+
+    @contextlib.asynccontextmanager
+    async def parent_lifespan(_: FastAPI):
+        async with sub_app.router.lifespan_context(sub_app):
+            yield
+
+    parent = FastAPI(lifespan=parent_lifespan)
+    parent.mount("/api/mcp-integration", auth_app)
+
+    from starlette.testclient import TestClient
+
+    with TestClient(parent) as client:
+        resp = client.post(
+            "/api/mcp-integration/mcp",
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "mount-probe", "version": "0"},
+                },
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert "serverInfo" in resp.json()["result"]
