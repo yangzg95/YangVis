@@ -72,6 +72,7 @@ from app.services.materials.service import MaterialService
 from app.services.videos.normalize import (
     MAX_SHOTS_FROM_MODEL,
     SHOT_MAX_S,
+    checkup_from_model,
     shots_from_model,
     text_of,
 )
@@ -508,6 +509,53 @@ def test_shots_from_model_carries_the_scene_key_for_chaining():
     assert shots_from_model([{"image_prompt": "p"}])[0]["scene_key"] == ""
     shot = shots_from_model([{"image_prompt": "p", "scene_key": "办公室工位" * 20}])[0]
     assert len(shot["scene_key"]) == 64
+
+
+def test_shots_from_model_folds_whitespace_inside_the_scene_key():
+    """多空格、全角空格与换行都折成单个半角空格：链式衔接是逐字比较，不能靠模型自觉。"""
+    shot = shots_from_model(
+        [{"image_prompt": "p", "scene_key": " 办公室　工位 \n"}]
+    )[0]
+    assert shot["scene_key"] == "办公室 工位"
+
+
+def test_checkup_reports_delta_adjustments_and_drops():
+    raw = {
+        "shots": [
+            {"image_prompt": "a", "duration_s": 5},
+            {"image_prompt": "b", "duration_s": 4, "dialogue": "一" * 25},
+            {"scene": "没有首帧提示词，丢掉"},
+            "不是对象",
+        ]
+    }
+    report = checkup_from_model(raw, target_s=10)
+
+    assert report["total_s"] == 10
+    assert report["delta_s"] == 0
+    assert report["dropped_shots"] == 2
+    # idx 按落库后的序号：被丢掉的行不占号，所以调时长的是第 2 镜。
+    assert report["adjusted"] == [{"idx": 2, "raw_s": 4, "duration_s": 5}]
+
+
+def test_checkup_without_target_skips_delta_and_clamps_oversized_shots():
+    """没给创作卡时长就没有差值；模型给 20 秒无台词，落库夹到 15，体检按落库值说话。"""
+    report = checkup_from_model([{"image_prompt": "a", "duration_s": 20}], target_s=None)
+
+    assert report == {
+        "target_s": None,
+        "total_s": 15,
+        "delta_s": None,
+        "adjusted": [{"idx": 1, "raw_s": 20, "duration_s": 15}],
+        "dropped_shots": 0,
+    }
+
+
+def test_checkup_handles_non_list_shots():
+    report = checkup_from_model({"shots": "一、开场\n二、正文"}, target_s=15)
+
+    assert report["total_s"] == 0
+    assert report["dropped_shots"] == 0
+    assert report["delta_s"] == -15
 
 
 # ---- 整批保存镜头 ------------------------------------------------------------
@@ -2147,6 +2195,49 @@ def test_detail_carries_the_script_run_breakdown(db):
 
     assert done.elapsed_ms == 312500, "合计取运行行的墙上时间，不是把各步相加"
     assert [row.elapsed_ms for row in done.steps] == [247300, 65100]
+
+
+def test_detail_carries_the_script_checkup(db):
+    """体检读侧现算：成功运行带报告，目标时长取创作卡原值、差值按落库时长算。"""
+    project = _project(db)
+    service = _service(db)
+    run, steps = _script_run(db, project)
+    run.status = RUN_SUCCEEDED
+    steps[0].status = STEP_SUCCEEDED
+    steps[0].parsed = {"duration_s": 12}
+    steps[1].status = STEP_SUCCEEDED
+    steps[1].parsed = {
+        "shots": [
+            {"image_prompt": "a", "duration_s": 5},
+            {"image_prompt": "b", "duration_s": 5},
+        ]
+    }
+    db.commit()
+    db.expire_all()
+
+    checkup = service.to_detail(service.get_project(project.id)).script_run.checkup
+
+    assert checkup is not None
+    assert checkup.target_s == 12
+    assert checkup.total_s == 10
+    assert checkup.delta_s == -2
+    assert checkup.adjusted == []
+    assert checkup.dropped_shots == 0
+
+
+def test_detail_hides_checkup_until_the_run_succeeds(db):
+    """在跑的运行清洗尚未落库：这时给报告是半截事实，不如不给。"""
+    project = _project(db)
+    service = _service(db)
+    run, steps = _script_run(db, project)
+    run.status = RUN_RUNNING
+    steps[0].status = STEP_SUCCEEDED
+    steps[0].parsed = {"duration_s": 12}
+    steps[1].status = STEP_RUNNING
+    db.commit()
+    db.expire_all()
+
+    assert service.to_detail(service.get_project(project.id)).script_run.checkup is None
 
 
 def test_detail_script_run_is_none_after_the_runs_are_pruned(db):

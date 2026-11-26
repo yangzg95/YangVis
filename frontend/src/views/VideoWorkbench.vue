@@ -911,6 +911,23 @@
             <div class="job-row">
               <span class="muted">合计</span><span>{{ scriptTotalText }}</span>
             </div>
+            <a-alert
+              v-if="scriptCheckupMessages.length"
+              type="warning"
+              show-icon
+              class="job-checkup"
+              message="分镜体检（不阻断，可在工作台手改）"
+            >
+              <template #description>
+                <p
+                  v-for="(line, index) in scriptCheckupMessages"
+                  :key="index"
+                  class="checkup-line"
+                >
+                  {{ line }}
+                </p>
+              </template>
+            </a-alert>
             <div class="hint">
               先定钩子与结构，再照它切镜，两步串行。网关日志一次调用一行，只看一行会少算前一步。
             </div>
@@ -1446,6 +1463,30 @@ const scriptTotalText = computed(() => {
   if (!run) return '—'
   if (run.elapsed_ms != null) return fmtElapsed(run.elapsed_ms)
   return run.started_at ? `已跑 ${fmtElapsed(liveMs(run.started_at))}` : '—'
+})
+/** 分镜体检：把后端清洗层替模型做的决定翻成人话，没有问题就一行都不给。 */
+const scriptCheckupMessages = computed<string[]>(() => {
+  const checkup = scriptRun.value?.checkup
+  if (!checkup) return []
+  const lines: string[] = []
+  if (checkup.delta_s) {
+    const diff = Math.abs(checkup.delta_s)
+    lines.push(
+      checkup.delta_s > 0
+        ? `分镜合计 ${checkup.total_s} 秒，比创作卡定的 ${checkup.target_s} 秒多 ${diff} 秒，可减镜或压时长`
+        : `分镜合计 ${checkup.total_s} 秒，比创作卡定的 ${checkup.target_s} 秒少 ${diff} 秒，可加镜或拉长镜头`,
+    )
+  }
+  if (checkup.adjusted.length) {
+    const detail = checkup.adjusted
+      .map((item) => `第 ${item.idx} 镜 ${item.raw_s}→${item.duration_s} 秒`)
+      .join('；')
+    lines.push(`有 ${checkup.adjusted.length} 镜台词偏长，时长已自动加长（${detail}）`)
+  }
+  if (checkup.dropped_shots) {
+    lines.push(`模型给的 ${checkup.dropped_shots} 个镜头因缺首帧提示词被丢弃，没进分镜列表`)
+  }
+  return lines
 })
 /** 这次要发出去的镜头：只认显式勾选，打开确认屏时默认全选。 */
 const renderTargets = computed(() =>
@@ -3296,6 +3337,19 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
 
 .job-error {
   margin-top: 4px;
+}
+
+.job-checkup {
+  margin-top: 6px;
+}
+
+.checkup-line {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.checkup-line + .checkup-line {
+  margin-top: 2px;
 }
 
 .job-ops {

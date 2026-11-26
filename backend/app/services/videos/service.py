@@ -39,6 +39,7 @@ from app.models.entities import (
     VideoProject,
     VideoShot,
     WorkflowRun,
+    WorkflowRunStep,
 )
 from app.models.schemas import (
     MediaCapacityItem,
@@ -51,6 +52,7 @@ from app.models.schemas import (
     VideoProjectDetail,
     VideoProjectItem,
     VideoPublish,
+    VideoScriptCheckup,
     VideoScriptRunOut,
     VideoScriptStepOut,
     VideoShotOut,
@@ -90,8 +92,9 @@ from app.services.publish import (
     PUBLISH_QUEUED,
 )
 from app.services.videos.normalize import (
-    SHOT_MAX_S,
-    SHOT_MIN_S,
+    checkup_from_model,
+    clamp_shot_duration,
+    normalize_scene_key,
     shots_from_model,
     text_of,
 )
@@ -104,7 +107,12 @@ from app.services.workflows.runs import (
     running_subjects,
     subject_state,
 )
-from app.services.workflows import STEP_SUCCEEDED, SUBJECT_UPLOADED, SUBJECT_VIDEO_PROJECT
+from app.services.workflows import (
+    RUN_SUCCEEDED,
+    STEP_SUCCEEDED,
+    SUBJECT_UPLOADED,
+    SUBJECT_VIDEO_PROJECT,
+)
 
 logger = logging.getLogger("yangvis.videos")
 
@@ -118,8 +126,8 @@ WORKFLOW_SCRIPT = "video-script-generation"
 STEP_BRIEF = "brief"
 STEP_SCRIPT = "script"
 
-# 镜头时长的落地区间跟着 normalize.SHOT_MIN_S / SHOT_MAX_S 走：那一层按台词长度
-# 重算时长用的就是这两个数，两处各写一份迟早会漂。
+# 镜头时长的落地区间统一走 normalize.clamp_shot_duration：那一层按台词长度重算时长
+# 用的是同一把尺子，两处各写一份迟早会漂。
 
 # 平台只影响人设里的节奏与时长偏好，不写死任何平台规则；这里是给策划师的那句话。
 PLATFORM_LABELS = {
@@ -791,9 +799,9 @@ class VideoService:
             if row is None:
                 row = VideoShot(project_id=project.id, owner_id=self._owner_id)
                 self._db.add(row)
-            row.duration_s = max(SHOT_MIN_S, min(SHOT_MAX_S, int(item.get("duration_s") or 5)))
+            row.duration_s = clamp_shot_duration(item.get("duration_s") or 5)
             row.scene = text_of(item.get("scene"), 512) or None
-            row.scene_key = text_of(item.get("scene_key"), 64)
+            row.scene_key = normalize_scene_key(item.get("scene_key"))
             row.camera = text_of(item.get("camera"), 256) or None
             row.action = text_of(item.get("action"), 256) or None
             row.dialogue = text_of(item.get("dialogue"), 512) or None
@@ -1699,6 +1707,32 @@ class VideoService:
                 )
                 for row in rows
             ],
+            checkup=self._script_checkup(run, rows),
+        )
+
+    def _script_checkup(
+        self, run: WorkflowRun, rows: Sequence[WorkflowRunStep]
+    ) -> Optional[VideoScriptCheckup]:
+        """从运行步骤的原始产物现算体检报告。
+
+        只认成功的运行：后处理失败（一镜都没落库）时 run 会被降级成 failed，
+        那时报告与实际镜头对不上，不如不给。目标时长取创作卡那一步的原值，
+        不经过 ``VideoBrief`` 的夹取，报告说的是「模型本来定了多少」。
+        """
+        if run.status != RUN_SUCCEEDED:
+            return None
+        by_key = {row.key: row for row in rows}
+        script_row = by_key.get(STEP_SCRIPT)
+        if script_row is None or not isinstance(script_row.parsed, dict):
+            return None
+        target_s = None
+        brief_row = by_key.get(STEP_BRIEF)
+        if brief_row is not None and isinstance(brief_row.parsed, dict):
+            value = brief_row.parsed.get("duration_s")
+            if isinstance(value, int) and not isinstance(value, bool):
+                target_s = value
+        return VideoScriptCheckup(
+            **checkup_from_model(script_row.parsed, target_s)
         )
 
 

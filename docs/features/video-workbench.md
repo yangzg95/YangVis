@@ -22,6 +22,25 @@ TTS 配音、素材与角色注入）分别见 [video-chain.md](video-chain.md)�
   「只选待处理」，一键勾出还没成功、当前也不在途的镜头（片段档还要这一档现在
   发得出去），补渲时不用手动取消一堆勾选。
 
+## 分镜体检（生成后的确定性提示）
+
+脚本生成成功后，右侧「脚本生成」卡片里可能出现一条非阻断的「分镜体检」告警，
+把清洗层替模型做的决定摆出来。它不影响分镜落库，用户照常在工作台手改后重新保存：
+
+- **总时长差值**：各镜时长合计与创作卡 `duration_s` 不一致（模型没把总时长切准、
+  或台词换算自动抬过镜长都会造成漂移），告警给出多/少几秒与调整方向。
+- **自动加长的镜头**：台词按 4.5 字/秒、1.3 倍提速余量换算后念不完的镜，落库时
+  自动抬时长（夹在 4-15 秒硬区间内），告警列出「第 N 镜 原秒数→落库秒数」。
+- **被丢弃的镜头**：模型给了但缺首帧提示词、无法渲染的镜在清洗阶段直接丢弃，
+  不占镜号；产物整体不是数组时按「一镜都没有」的明确失败处理，不在此列。
+
+报告**不入库**：读详情时从该次运行步骤保存的原始产物现算（纯函数
+`normalize.checkup_from_model`），描述的是「这次生成」而非项目现状，所以用户手改
+分镜后以工作台为准；运行在跑或失败时不给报告（清洗尚未落库，报了是半截事实），
+运行记录被留存清理删掉后也不再显示。场景标识另有落库归一：`normalize_scene_key`
+把连续空白（含全角空格、换行）折成单个半角空格，模型手打多空格不会再让链式衔接
+静默失效，MCP 写入与前端手填走 `save_shots` 同一归一。
+
 ## 片段连播与问题定位
 
 - **片段连播**：预览区标题栏的「连播片段（N）」按镜头顺序自动接续播放所有成功
@@ -70,17 +89,21 @@ TTS 配音、素材与角色注入）分别见 [video-chain.md](video-chain.md)�
 
 | 位置 | 职责 |
 | --- | --- |
-| `backend/app/services/videos/service.py` | `list_projects(keyword, order)` 白名单排序与标题转义；`compose_publish(allow_missing)` 的片段筛选、跳过留痕与 `_tts_snapshot` 起点重算 |
+| `backend/app/services/videos/normalize.py` | `checkup_from_model` 纯函数体检（总时长差值、自动调长镜、丢弃镜计数）；`normalize_scene_key` 场景标识空白折叠；`clamp_shot_duration` 落库时长区间，与 `save_shots` 同一把尺子 |
+| `backend/app/services/videos/service.py` | `_script_checkup` 读侧按运行步骤原始产物现算（仅成功运行）；`save_shots` 走统一时长夹取与场景标识归一；`list_projects(keyword, order)` 白名单排序与标题转义；`compose_publish(allow_missing)` 的片段筛选、跳过留痕与 `_tts_snapshot` 起点重算 |
 | `backend/app/routers/videos.py` | 列表 `q/order` 查询参数；`compose` 收 `VideoComposeIn` |
-| `backend/app/models/schemas.py` | `VideoComposeIn.allow_missing` |
-| `frontend/src/views/VideoWorkbench.vue` | 拖拽排序、状态点、连播、待处理导航与 query 定位、只选待处理、草稿片入口与门槛 |
+| `backend/app/models/schemas.py` | `VideoScriptCheckup`/`VideoDurationAdjustment` 挂在 `VideoScriptRunOut.checkup`（可空）；`VideoComposeIn.allow_missing` |
+| `frontend/src/api/videos.ts` | `VideoScriptCheckup` 类型与 `VideoScriptRun.checkup` |
+| `frontend/src/views/VideoWorkbench.vue` | 拖拽排序、状态点、连播、待处理导航与 query 定位、只选待处理、草稿片入口与门槛、`scriptCheckupMessages` 体检告警 |
 | `frontend/src/views/Videos.vue`（壳）、`components/videos/VideoProjectsPanel.vue` | 三页签壳（片子/人物库/素材库，tab 走 query）；片子页签的标题搜索、排序选择、attention 跳转 |
 | `frontend/src/components/videos/CharacterPicker.vue` | 内联简版建档（见 characters.md） |
 
 ## 测试
 
 - `test_videos.py`：列表标题模糊、四档排序、非法排序回落、通配符转义、HTTP 查询参数；
-  片段存素材（复制为视频类素材、名字/分组由服务端定、产物不移动、无成功片段拒绝）。
+  片段存素材（复制为视频类素材、名字/分组由服务端定、产物不移动、无成功片段拒绝）；
+  分镜体检纯函数三场景（差值+自动调长+丢弃计数、无创作卡目标只给夹取、非数组产物）、
+  `scene_key` 多空格/全角空格折叠、详情在运行成功后带体检而在跑时不给。
 - `test_publish_compose.py`：草稿片跳过缺失镜头并留痕、无成功片段拒绝、
   草稿模式下 TTS 起点按保留镜头重算（镜 3 的起点从全片的 10s 变为新序列的 5s）；
   严格模式缺片段仍拒绝的既有断言全部保留。

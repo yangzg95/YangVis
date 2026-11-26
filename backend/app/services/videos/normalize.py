@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 # 一镜最多这么多条：模型给超了是它没数过镜数，留着后面的镜头既挤掉前面的排序，
 # 又让用户以为分镜就是这么多。
@@ -33,6 +33,10 @@ VOICE_MAX_TEMPO = 1.3
 
 # 标点不占发音时间，但按字符数算语速时它们会被当成字，所以先摘掉。
 _NON_SPEECH_RE = re.compile(r"[\s,.;:!?'\"，。、；：！？「」『』“”‘’（）()【】《》\-—~·]")
+
+# 场景标识里的空白没有语义：模型偶尔写出「办公室 工位」（多空格）或全角空格，
+# 而链式衔接是逐字相等比较，一个空格之差就接不上尾帧。
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 def spoken_char_count(text: str) -> int:
@@ -55,6 +59,15 @@ def fit_duration_s(dialogue: str, duration_s: int) -> int:
     return max(duration_s, min(SHOT_MAX_S, needed))
 
 
+def clamp_shot_duration(seconds: Any) -> int:
+    """落库的最终时长区间：与 ``VideoService.save_shots`` 同一把尺子。
+
+    体检报告要按落库后的值说话，不能只算 ``fit_duration_s``——模型给一镜 20 秒
+    且没有台词时，台词换算不抬时长，但落库仍会被夹到 15。
+    """
+    return max(SHOT_MIN_S, min(SHOT_MAX_S, int(seconds)))
+
+
 def text_of(value: Any, limit: int) -> str:
     """把任意值收成一段字符串：``None`` 变空串，数字转字符串，最后按列宽裁。
 
@@ -69,6 +82,15 @@ def text_of(value: Any, limit: int) -> str:
     return value.strip()[:limit]
 
 
+def normalize_scene_key(value: Any) -> str:
+    """场景标识归一：裁到列宽后，把所有连续空白（含全角空格、换行）折成一个半角空格。
+
+    链式衔接只认逐字相等的字符串，模型在第 2 镜把「办公室工位」写成「办公室 工位」
+    就会静默失去尾帧衔接；空白不带语义，落库前统一折叠比提示词里叮嘱更可靠。
+    """
+    return _WHITESPACE_RE.sub(" ", text_of(value, 64)).strip()
+
+
 def _duration_of(value: Any) -> int:
     """时长取整数秒：``"5秒"``、``5.0``、``"5"`` 都要能落下来。"""
     if isinstance(value, bool):
@@ -79,41 +101,87 @@ def _duration_of(value: Any) -> int:
     return int(digits) if digits else 5
 
 
-def shots_from_model(raw: Any) -> List[Dict[str, Any]]:
-    """把 ``shots`` 数组变成 :class:`VideoShotIn` 收得下的字典列表。
+def _raw_shot_items(raw: Any) -> List[Any]:
+    """取出模型产物里的镜头数组，套了一层 ``{"shots": {...}}`` 就解开。
 
-    不认识的非数组形状（模型把分镜写成 markdown 表格、或整个对象套了一层
-    ``{"shots": {...}}``）一律返回空列表，让调用方按「一镜都没有」处理——
-    那是一次明确的失败，比拿半截结构往下走强。
+    不认识的非数组形状（模型把分镜写成 markdown 表格）一律返回空列表，让调用方
+    按「一镜都没有」处理——那是一次明确的失败，比拿半截结构往下走强。
     """
     if isinstance(raw, dict):
         raw = raw.get("shots")
     if not isinstance(raw, list):
         return []
+    return list(raw[:MAX_SHOTS_FROM_MODEL])
 
+
+def _shot_from_item(item: Any) -> Optional[Dict[str, Any]]:
+    """一行原始镜头 → 落库字典；不是对象或没有首帧提示词就返回 ``None``。
+
+    一镜只有画面没有提示词，等于这一镜无法渲染；这种行留着就是列表里一个永远
+    点不亮的格子，所以在这里就丢掉，也不替模型编一句。
+    """
+    if not isinstance(item, dict):
+        return None
+    image_prompt = text_of(item.get("image_prompt"), 1024)
+    if not image_prompt:
+        return None
+    dialogue = text_of(item.get("dialogue"), 512)
+    return {
+        "duration_s": fit_duration_s(dialogue, _duration_of(item.get("duration_s"))),
+        "scene": text_of(item.get("scene"), 512),
+        # 场景标识：链式衔接靠它判断相邻两镜是不是同一个场景。
+        "scene_key": normalize_scene_key(item.get("scene_key")),
+        "camera": text_of(item.get("camera"), 256),
+        "action": text_of(item.get("action"), 256),
+        "dialogue": dialogue,
+        "on_screen_text": text_of(item.get("on_screen_text"), 256),
+        "image_prompt": image_prompt,
+        "video_prompt": text_of(item.get("video_prompt"), 1024),
+        "gen_mode": text_of(item.get("gen_mode"), 24),
+    }
+
+
+def shots_from_model(raw: Any) -> List[Dict[str, Any]]:
+    """把 ``shots`` 数组变成 :class:`VideoShotIn` 收得下的字典列表。"""
     shots: List[Dict[str, Any]] = []
-    for item in raw[:MAX_SHOTS_FROM_MODEL]:
+    for item in _raw_shot_items(raw):
+        shot = _shot_from_item(item)
+        if shot is not None:
+            shots.append(shot)
+    return shots
+
+
+def checkup_from_model(raw_script: Any, target_s: Optional[int]) -> Dict[str, Any]:
+    """从分镜步的**原始产物**推一份落库体检（纯函数，读侧按运行快照现算，不另存）。
+
+    报告三件清洗层替模型做的决定：分镜合计与创作卡总时长差多少、哪些镜的时长被
+    自动抬过或夹过、模型给的哪几镜因缺首帧提示词被丢。``idx`` 按落库后的序号
+    （被丢掉的行不占号），与工作台镜号、``save_shots`` 的 ``sort_order`` 同口径。
+    """
+    adjusted: List[Dict[str, int]] = []
+    total_s = 0
+    dropped = 0
+    order = 0
+    for item in _raw_shot_items(raw_script):
         if not isinstance(item, dict):
+            dropped += 1
             continue
-        # 一镜只有画面没有提示词，等于这一镜无法渲染；这种行留着就是列表里
-        # 一个永远点不亮的格子，所以在这里就丢掉。
         image_prompt = text_of(item.get("image_prompt"), 1024)
         if not image_prompt:
+            dropped += 1
             continue
+        order += 1
         dialogue = text_of(item.get("dialogue"), 512)
-        shots.append(
-            {
-                "duration_s": fit_duration_s(dialogue, _duration_of(item.get("duration_s"))),
-                "scene": text_of(item.get("scene"), 512),
-                # 场景标识：链式衔接靠它判断相邻两镜是不是同一个场景。
-                "scene_key": text_of(item.get("scene_key"), 64),
-                "camera": text_of(item.get("camera"), 256),
-                "action": text_of(item.get("action"), 256),
-                "dialogue": dialogue,
-                "on_screen_text": text_of(item.get("on_screen_text"), 256),
-                "image_prompt": image_prompt,
-                "video_prompt": text_of(item.get("video_prompt"), 1024),
-                "gen_mode": text_of(item.get("gen_mode"), 24),
-            }
-        )
-    return shots
+        raw_seconds = _duration_of(item.get("duration_s"))
+        # 与落库路径同一套换算：先按台词抬时长，再夹进 4-15 的硬区间。
+        landed = clamp_shot_duration(fit_duration_s(dialogue, raw_seconds))
+        total_s += landed
+        if landed != raw_seconds:
+            adjusted.append({"idx": order, "raw_s": raw_seconds, "duration_s": landed})
+    return {
+        "target_s": target_s,
+        "total_s": total_s,
+        "delta_s": None if target_s is None else total_s - target_s,
+        "adjusted": adjusted,
+        "dropped_shots": dropped,
+    }

@@ -108,7 +108,7 @@ attempts、不发任何请求，只是每轮 tick 被依赖门跳过。
 | `services/media/jobs.py` `_store_last_frame` | 视频成功的同一 tick 内下载尾帧并落盘（24h 失效，不能延迟）；失败只告警不影响视频成功态 |
 | 同文件 `_apply_chain_gate` | tick 提交门：上游在途则跳过、上游终态失败判 `ChainBroken`/`ChainPrevMissing`、尾帧就绪才放行 |
 | 同文件 `_inject_chain_frame` | 提交前把作业 `images` 整体替换为上镜尾帧（role=first_frame），打 `injected` 标记持久化，重启不重复替换 |
-| `services/videos/normalize.py` | `shots_from_model` 产出 `scene_key`（裁 64 字符）；`fit_duration_s` 把台词字数换算成不低于的镜长（`SHOT_MAX_S` 封顶，只抬不压） |
+| `services/videos/normalize.py` | `shots_from_model` 产出 `scene_key`（裁 64 字符，`normalize_scene_key` 折叠内部连续空白含全角空格）；`fit_duration_s` 把台词字数换算成不低于的镜长（`SHOT_MAX_S` 封顶，只抬不压）；`checkup_from_model` 按运行原始产物现算分镜体检（见 [video-workbench.md](video-workbench.md)） |
 | `services/videos/service.py` `render_clips` | `chain_source` 逐镜判定衔接对象、`chain_plan` 按前镜作业实况决定是否带 chain 块、同批新作业优先的快照 |
 | `services/publish/composer.py` | `probe_size` + `_styled_filter`（淡入淡出 + 递进 `zoompan`）+ `_concat_styled`；`build_voiceover` 的 J-cut 槽位口径 |
 | `services/agents.py` | video-storyboarder 第 4 条（台词字数↔时长）、第 7 条（动作/镜头位移/结束状态）、第 15 条（`scene_key`）与 JSON 样例 |

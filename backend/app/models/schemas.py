@@ -3447,6 +3447,28 @@ class VideoScriptStepOut(BaseModel):
     finished_at: Optional[datetime] = None
 
 
+class VideoDurationAdjustment(BaseModel):
+    """清洗层替模型改过时长的一镜：``raw_s`` 是模型原值，``duration_s`` 是落库值。"""
+
+    idx: int
+    raw_s: int
+    duration_s: int
+
+
+class VideoScriptCheckup(BaseModel):
+    """脚本生成后的确定性体检：不阻断保存，只把清洗层替模型做的决定摆给用户看。
+
+    读侧从运行步骤的原始产物现算（见 ``normalize.checkup_from_model``），不入库：
+    它描述的是「这次生成」而不是项目现状，用户在工作台手改之后以工作台为准。
+    """
+
+    target_s: Optional[int] = None
+    total_s: int = 0
+    delta_s: Optional[int] = None
+    adjusted: List[VideoDurationAdjustment] = Field(default_factory=list)
+    dropped_shots: int = 0
+
+
 class VideoScriptRunOut(BaseModel):
     """认领本项目的那条脚本运行。
 
@@ -3459,6 +3481,8 @@ class VideoScriptRunOut(BaseModel):
     elapsed_ms: Optional[int] = None
     started_at: Optional[datetime] = None
     steps: List[VideoScriptStepOut] = Field(default_factory=list)
+    # 只在运行成功后给：跑挂时清洗尚未落库，报半截事实只会误导。
+    checkup: Optional[VideoScriptCheckup] = None
 
 
 class VideoStageProgress(BaseModel):

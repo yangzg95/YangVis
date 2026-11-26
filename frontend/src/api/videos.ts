@@ -146,6 +146,22 @@ export interface VideoScriptStep {
   finished_at: string | null
 }
 
+/** 清洗层替模型改过时长的一镜：raw_s 是模型原值，duration_s 是落库值。 */
+export interface VideoDurationAdjustment {
+  idx: number
+  raw_s: number
+  duration_s: number
+}
+
+/** 脚本生成后的确定性体检：不阻断，只把清洗层替模型做的决定摆出来。 */
+export interface VideoScriptCheckup {
+  target_s: number | null
+  total_s: number
+  delta_s: number | null
+  adjusted: VideoDurationAdjustment[]
+  dropped_shots: number
+}
+
 /** 最近一次脚本生成。两步串行，AI 网关按调用分行记日志，这里给整条的分解。 */
 export interface VideoScriptRun {
   id: number
@@ -154,6 +170,8 @@ export interface VideoScriptRun {
   elapsed_ms: number | null
   started_at: string | null
   steps: VideoScriptStep[]
+  /** 仅运行成功后给：总时长差值、自动调过时长的镜头、被丢弃的镜头。 */
+  checkup: VideoScriptCheckup | null
 }
 
 /** 发布作业状态；通道字面量与后端 Literal 白名单一字不差。 */
