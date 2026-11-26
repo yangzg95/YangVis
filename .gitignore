@@ -3,6 +3,8 @@ backend/src/main/resources/static/
 backend/static/
 # 用户上传的图片（幻灯片配图）——运行时资产，不进版本库
 backend/uploads/
+# 运维脚本的本地数据（生图备份等二进制产物），不进版本库
+backend/data/
 backend/**/__pycache__/
 __pycache__/
 *.pyc

@@ -283,6 +283,15 @@ app.include_router(devtools.router, prefix=API_PREFIX)
 # base_url 就是 http://<host>:<port>/v1，与各家 SDK 的默认约定一致。
 app.include_router(ai_gateway_openai.router)
 
+# MCP 集成端点：配了 MCP_SERVER_TOKEN 且绑定账号有效才挂载，否则路径整体不存在。
+# 子应用内部的 streamable-http 路由是 /mcp，完整端点为 /api/mcp-integration/mcp。
+from app.services.mcp_integration import build_mcp_app  # noqa: E402
+
+_mcp_app = build_mcp_app()
+if _mcp_app is not None:
+    app.mount(f"{API_PREFIX}/mcp-integration", _mcp_app, name="mcp-integration")
+    logger.info("mcp integration mounted at %s/mcp", f"{API_PREFIX}/mcp-integration")
+
 
 # ---- 错误处理 --------------------------------------------------------
 

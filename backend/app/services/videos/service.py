@@ -451,11 +451,15 @@ class VideoService:
         style: Optional[Dict[str, Any]],
         params: Optional[Dict[str, Any]],
         character_ids: Optional[List[str]] = None,
+        start_run: bool = True,
     ) -> VideoProject:
         """落一行项目并为它建一条脚本运行。
 
         ``title`` 留空时从想法里掐一段：列表页得说得出这是哪个片子，而用户在
         只写了一句话想法的时候并不想再起一个名字。
+
+        ``start_run=False`` 只落项目行、不建 workflow_run：MCP 集成端点自带
+        分镜入库，建一条永远没人驱动的 pending 运行只会让工作台一直转圈。
         """
         clean_idea = (idea or "").strip()
         if not clean_idea:
@@ -480,7 +484,8 @@ class VideoService:
         self._db.add(project)
         self._db.commit()
         self._db.refresh(project)
-        self._start_script_run(project)
+        if start_run:
+            self._start_script_run(project)
         logger.info(
             "video project created: id=%s owner=%s title=%r idea_chars=%s duration=%s characters=%s",
             project.id,

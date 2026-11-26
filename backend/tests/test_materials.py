@@ -850,8 +850,8 @@ def _make_legacy_video_shape(db, engine):
     db.execute(
         text(
             "INSERT INTO video_shot (project_id, owner_id, sort_order, start_s, duration_s, "
-            "gen_mode, image_prompt, ref_asset_ids) "
-            "VALUES (:project_id, :owner_id, 1, 0, 5, 'first_frame', '首帧提示词', :refs)"
+            "gen_mode, image_prompt, scene_key, ref_asset_ids) "
+            "VALUES (:project_id, :owner_id, 1, 0, 5, 'first_frame', '首帧提示词', '', :refs)"
         ),
         {"project_id": project.id, "owner_id": OWNER, "refs": json.dumps([old_id])},
     )

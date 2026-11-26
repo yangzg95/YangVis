@@ -327,6 +327,19 @@ class Settings(BaseSettings):
     # 配音轨统一重采样到这个采样率再编码 AAC，避免各句 mp3 采样率不一致。
     TTS_SAMPLE_RATE: int = 44100
 
+    # MCP 集成端点（把短视频分镜的读写能力暴露给外部 AI agent）。
+    # 留空 = 不挂载 MCP server，/api/mcp-integration 路径整体不存在，默认关闭；
+    # 配置后外部 agent 凭「Authorization: Bearer <token>」连接 streamable-http 端点。
+    # 生成：python -c "import secrets; print(secrets.token_urlsafe(32))"
+    MCP_SERVER_TOKEN: str = ""
+    # 该令牌绑定的账号 id：MCP 工具一律以这个 owner 身份读写，与 NOTIFY_APP_TOKEN
+    # 同一静态令牌模式。留空或账号不存在/被禁用时端点拒绝服务。
+    MCP_SERVER_OWNER_ID: int | None = None
+    # DNS rebinding 防护的 Host 白名单，逗号分隔，支持「域名:*」通配端口
+    # （如 yangvis.nanwa.xyz:*）。留空时只放行本机回环（localhost/127.0.0.1/[::1]）；
+    # 经域名或反代暴露时必须把对外 Host 显式加进来，否则 MCP 客户端会收到 421。
+    MCP_SERVER_ALLOWED_HOSTS: str = ""
+
     # 智能应用 · 创作（写小说 / 写文章）
     # 一个账号能建多少部作品，以及一部作品最多多少个正文块（小说章节 / 文章段落）。
     WRITING_MAX_WORKS_PER_OWNER: int = 100
