@@ -38,7 +38,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -402,7 +402,14 @@ async def _poll(db: Session, job: MediaJob, config: ModelConfig) -> None:
     """查一次视频任务状态，并按上游给的结果往下推。"""
     state = await ark.get_video_task(config, str(job.remote_task_id))
     job.last_polled_at = db_now()
-    job.status = state.status or job.status
+    # 方舟任务刚创建的几秒内 GET 回来仍可能是 "queued"（上游排队中）。这个词与
+    # 本地 JOB_QUEUED 字面相同、语义却不同：本地一旦把已提交作业写成 queued，它会
+    # 同时落进两个选择器的缝隙——待提交只要 submitted_at IS NULL、待轮询只要
+    # running/downloading——从此没有任何 tick 再碰它，直到 48 小时 stale 判死。
+    # 已提交的作业在本地只允许 running/downloading 与终态，上游排队就映射成 running。
+    job.status = (
+        JOB_RUNNING if state.status == JOB_QUEUED else (state.status or job.status)
+    )
     job.usage = state.usage or job.usage
     job.response = _trim(state.raw)
 
@@ -476,7 +483,19 @@ def _due_poll_ids(db: Session) -> List[int]:
         for job_id in db.execute(
             select(MediaJob.id)
             .where(MediaJob.kind == KIND_VIDEO)
-            .where(MediaJob.status.in_((JOB_RUNNING, JOB_DOWNLOADING)))
+            .where(
+                or_(
+                    MediaJob.status.in_((JOB_RUNNING, JOB_DOWNLOADING)),
+                    # 自愈：被旧版本上游 queued 回声打回排队态的遗留行（见 _poll）。
+                    # 三个条件同时满足才是「已提交但掉队」的作业；真排队的作业
+                    # submitted_at 为空，绝不能从这条路走——那会变成重复提交、重复扣费。
+                    and_(
+                        MediaJob.status == JOB_QUEUED,
+                        MediaJob.submitted_at.is_not(None),
+                        MediaJob.remote_task_id.is_not(None),
+                    ),
+                )
+            )
             .where(MediaJob.submitted_at.is_not(None))
             .where(
                 or_(MediaJob.last_polled_at.is_(None), MediaJob.last_polled_at < due_before)
@@ -734,7 +753,19 @@ async def _advance(job_id: int) -> None:
             db.commit()
             await _submit(db, job, config)
         elif job.kind == KIND_VIDEO and job.status == JOB_QUEUED:
-            await _submit(db, job, config)
+            if job.submitted_at is not None and job.remote_task_id:
+                # 掉队的已提交作业（_due_poll_ids 的自愈分支捞回来的）：归位到
+                # running 后接着轮询，绝不能走 _submit——方舟任务已经建过、钱已扣。
+                logger.warning(
+                    "media job self-healed from orphaned queued state: id=%s remote=%s",
+                    job.id,
+                    job.remote_task_id,
+                )
+                job.status = JOB_RUNNING
+                db.commit()
+                await _poll(db, job, config)
+            else:
+                await _submit(db, job, config)
         elif job.kind == KIND_VIDEO and job.status == JOB_RUNNING:
             await _poll(db, job, config)
     except Exception as exc:  # noqa: BLE001 - 单条作业的失败不能拖垮整个循环

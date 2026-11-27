@@ -479,6 +479,84 @@ def test_video_job_is_submitted_then_polled_then_stored(db, fake_ark):
     assert fake_ark.downloaded == ["https://ark.example.com/1.mp4"]
 
 
+def test_upstream_queued_echo_keeps_local_job_running(db, fake_ark):
+    """方舟任务刚建的几秒内 GET 仍回 queued：本地已提交作业不得被打回排队态。
+
+    旧写法直接用上游 status 覆盖本地，queued 回声会让作业落进
+    ``_due_submit_ids``（要 submitted_at IS NULL）与 ``_due_poll_ids``（要
+    running/downloading）的缝隙，永久卡到 48 小时 stale 判死。
+    """
+    fake_ark.artifact_bytes = MP4
+    fake_ark.poll_states = [
+        ark.TaskState(
+            task_id="task-1",
+            status=JOB_QUEUED,
+            raw={"id": "task-1", "status": "queued"},
+        ),
+        ark.TaskState(
+            task_id="task-1",
+            status=JOB_SUCCEEDED,
+            video_url="https://ark.example.com/1.mp4",
+            raw={"id": "task-1", "status": "succeeded", "content": {"video_url": "x"}},
+        ),
+    ]
+    job = _queued(
+        db,
+        KIND_VIDEO,
+        biz_id=7,
+        request={"project_id": 7, "prompt": "动起来", "params": {"ratio": "9:16", "duration": 5}},
+    )
+
+    _tick(db)  # 提交
+    db.refresh(job)
+    assert job.status == JOB_RUNNING and job.remote_task_id == "task-1"
+
+    _tick(db)  # 第一次查：上游仍在排队
+    db.refresh(job)
+    assert job.status == JOB_RUNNING, "上游 queued 只能映射回本地 running，submitted_at 保持非空"
+    assert job.submitted_at is not None and job.remote_task_id == "task-1"
+    assert fake_ark.submits and len(fake_ark.submits) == 1, "没有重复提交"
+
+    _tick(db)  # 第二次查：出片，转存
+    db.refresh(job)
+    assert job.status == JOB_SUCCEEDED and job.rel_path.endswith(".mp4")
+    assert fake_ark.polled == ["task-1", "task-1"]
+
+
+def test_orphaned_submitted_queued_job_is_self_healed(db, fake_ark):
+    """线上事故形态的存量行：queued + submitted_at 非空 + 有 remote_task_id。
+
+    新代码要在 tick 里把它认回轮询轨道：只查原任务、绝不重新提交（重复扣费），
+    拿到结果后正常转存。
+    """
+    fake_ark.artifact_bytes = MP4
+    fake_ark.poll_states = [
+        ark.TaskState(
+            task_id="task-9",
+            status=JOB_SUCCEEDED,
+            video_url="https://ark.example.com/9.mp4",
+            raw={"id": "task-9", "status": "succeeded", "content": {"video_url": "x"}},
+        )
+    ]
+    job = _queued(
+        db,
+        KIND_VIDEO,
+        biz_id=7,
+        status=JOB_QUEUED,
+        submitted_at=db_now(),
+        last_polled_at=db_now(),
+        remote_task_id="task-9",
+        response={"id": "task-9", "status": "queued"},
+    )
+
+    assert _tick(db) == 1
+    db.refresh(job)
+
+    assert job.status == JOB_SUCCEEDED and job.rel_path.endswith(".mp4")
+    assert fake_ark.submits == [], "孤儿行只能轮询原任务，重新提交就是再扣一次费"
+    assert fake_ark.polled == ["task-9"]
+
+
 def test_video_content_keeps_the_roles(db, monkeypatch):
     monkeypatch.setattr(
         jobs,
