@@ -76,10 +76,11 @@ class StoryboardShot(BaseModel):
         "跟环绕，说清方向幅度）、结束状态；不要重复 image_prompt 的画面描述。"
         "dialogue 留空的镜头要显式写「人物不说话，嘴唇保持闭合」。",
     )
-    gen_mode: GenMode = Field(
-        default="first_frame",
-        description="first_frame=先出首帧再驱动（默认，人物一致性最稳）；"
-        "reference=参考图生视频，需在项目素材库另挂图片素材；t2v=纯文生视频。",
+    gen_mode: Optional[GenMode] = Field(
+        default=None,
+        description="生成方式；不传或给 null 时走项目智能默认：角色组全员配了方舟"
+        "人像素材则 reference，否则 first_frame。first_frame=先出首帧再驱动；"
+        "reference=参考图生视频（角色素材或镜头图片素材至少有一个可用）；t2v=纯文生视频。",
     )
     material_ids: List[str] = Field(
         default_factory=list,

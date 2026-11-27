@@ -140,6 +140,22 @@ def test_save_storyboard_replaces_whole_set(backend, maker):
         assert len(rows) == 3  # 旧的那一镜被整包替换，不是追加
 
 
+def test_save_storyboard_without_gen_mode_falls_back_to_smart_default(backend, maker):
+    created = backend.create_project(CreateProjectInput(idea="选题"))
+    project_id = created["data"]["project_id"]
+
+    saved = backend.save_storyboard(
+        SaveStoryboardInput(project_id=project_id, shots=[_shot(1)])
+    )
+    assert saved["ok"] is True
+    with maker() as db:
+        shot = db.scalars(
+            select(VideoShot).where(VideoShot.project_id == project_id)
+        ).first()
+        # MCP 未传 gen_mode（schema 默认 None）：无角色项目智能默认回首帧档。
+        assert shot is not None and shot.gen_mode == "first_frame"
+
+
 def test_save_storyboard_unknown_project_is_failed_envelope(backend):
     result = backend.save_storyboard(
         SaveStoryboardInput(project_id=9999, shots=[_shot(1)])

@@ -6,6 +6,24 @@ TTS 配音、素材与角色注入）分别见 [video-chain.md](video-chain.md)�
 [video-tts.md](video-tts.md)、[materials.md](materials.md)、
 [characters.md](characters.md)，这里不重复。
 
+## 生成方式的智能默认
+
+每个分镜各自带 `gen_mode`，没有项目级批量开关。新镜头的默认值按项目角色组动态决定
+（后端 `VideoService._default_gen_mode`，前端 `smartDefaultGenMode` 同口径）：
+
+- 角色组非空、没有缺失角色、且**每个角色都配了人像素材 ID** → 默认「参考图生视频」
+  （`reference`）：这条链路只发 `asset://` 素材引用，本地真人形象图不上送，绕开
+  Seedance 对真人脸输入图的审核；
+- 其余情况（没选角色、有角色没配素材、角色被删）→ 默认「首帧生视频」
+  （`first_frame`）：参考图档在没有可用参考图时会被整批拒，默认值必须保证新镜头
+  落下来就能渲。
+
+三个入口同一规则：AI 脚本生成（分镜师 prompt 第 8 条 + 角色段落里的「生成方式约定」，
+只有整组配满素材时才指示模型标 `reference`）、MCP `save_storyboard`（schema 字段
+可空，缺省回落同一判定）、工作台手工加镜。显式选择永远优先：镜头上手动选过的档位、
+模型合法输出的档位都不会被默认值覆盖。注意尾帧链式衔接只在首帧档生效，整组走
+reference 的项目不参与同场景自动接尾帧。
+
 ## 分镜整理
 
 - **拖拽排序**：分镜列表整行可拖（原生 HTML5 drag，无第三方依赖），与上下箭头

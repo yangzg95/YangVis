@@ -1337,19 +1337,20 @@ const MAX_REFS_PER_SHOT = 4
 const MAX_SEGMENTS = 8
 
 const GEN_MODE_OPTIONS: { value: VideoGenMode; label: string; disabled?: boolean }[] = [
-  { value: 'first_frame', label: '首帧生视频（默认）' },
+  { value: 'first_frame', label: '首帧生视频' },
   { value: 't2v', label: '文生视频' },
   { value: 'first_last_frame', label: '首尾帧生视频（还没开）', disabled: true },
   { value: 'reference', label: '参考图生视频' },
 ]
 const GEN_MODE_HINTS: Record<VideoGenMode, string> = {
-  first_frame: '先出这一镜的首帧，再由首帧生成片段：长什么样由首帧定，怎么动由运动提示词定。',
+  first_frame: '先出这一镜的首帧，再由首帧生成片段：长什么样由首帧定，怎么动由运动提示词定。角色没配齐人像素材的项目，新镜头默认这一档。',
   t2v: '直接从提示词生成视频，不需要首帧——画面一致性强依赖参考图时不建议选它。',
   first_last_frame:
     '给定首尾两帧，中间由模型补。这一档还没开：尾帧要另起一条产物链路，选了会在入队时被拒。',
   reference:
     '用参考图当主体，模型按参考图里的形象生成：人物一致性靠这一档。吃图片类素材与出场角色的形象图；' +
-    '角色配了「人像素材 ID」时用它进模型（视频模型拒收含真人面孔的输入图），此时本镜不必出首帧。',
+    '角色配了「人像素材 ID」时用它进模型（视频模型拒收含真人面孔的输入图），此时本镜不必出首帧。' +
+    '出场角色全员配了人像素材 ID 的项目，新镜头默认这一档。',
 }
 const RATIO_OPTIONS = [
   { value: 'adaptive', label: '自适应' },
@@ -1753,6 +1754,19 @@ const previewHint = computed(() => {
 
 // ---- 载入与轮询 --------------------------------------------------------------
 
+/**
+ * 新镜头的默认生成方式，与后端 VideoService._default_gen_mode 同口径：角色组全员配了
+ * 方舟人像素材时默认参考图档（本地真人图不发上游，绕开真人脸审核），其余回首帧档。
+ * 角色清单还没拉到时按未配齐处理，保守回落到首帧档——它不依赖任何参考图，总能渲。
+ */
+function smartDefaultGenMode(): VideoGenMode {
+  if (!castIds.value.length) return 'first_frame'
+  const allAsset = castIds.value.every((id) =>
+    characters.value.find((item) => String(item.id) === String(id))?.asset_id,
+  )
+  return allAsset ? 'reference' : 'first_frame'
+}
+
 function blankShot(): VideoShot {
   // 新镜头的 id 由服务端发放：本地用 0 占位，保存时转成「不带 id = 新建」。
   return {
@@ -1768,7 +1782,7 @@ function blankShot(): VideoShot {
     on_screen_text: '',
     image_prompt: '',
     video_prompt: '',
-    gen_mode: 'first_frame',
+    gen_mode: smartDefaultGenMode(),
     material_ids: [],
     image_job: null,
     video_job: null,

@@ -703,6 +703,36 @@ def test_save_shots_defaults_the_gen_mode(db):
     assert modes == [MODE_T2V, MODE_FIRST_FRAME], "白名单外的值回落到默认档而不是进库"
 
 
+def test_smart_default_gen_mode_when_all_cast_assetized(db):
+    first = _character(db, "老贾", asset_id="asset-20260720211757-qnrdr")
+    second = _character(db, "老林", asset_id="asset-20260720211800-abcde")
+    project = _project(db, character_ids=[str(first.id), str(second.id)])
+    service = _service(db)
+
+    # 空串模拟模型没输出 gen_mode：整组配满素材时智能默认 reference；
+    # 显式选择（t2v）是用户/模型的明确决定，智能默认不得覆盖。
+    service.save_shots(project.id, [_shot({"gen_mode": ""}), _shot({"gen_mode": MODE_T2V})])
+    modes = [row.gen_mode for row in service.shots_of(project.id)]
+    assert modes == [MODE_REFERENCE, MODE_T2V]
+
+
+def test_smart_default_gen_mode_falls_back_when_asset_not_fully_configured(db):
+    with_asset = _character(db, "老贾", asset_id="asset-20260720211757-qnrdr")
+    plain = _character(db, "老林")
+    project = _project(db, character_ids=[str(with_asset.id), str(plain.id)])
+    service = _service(db)
+
+    # 只配了一个角色：参考图档会有镜头缺参考，保守回首帧档。
+    service.save_shots(project.id, [_shot({"gen_mode": ""})])
+    assert service.shots_of(project.id)[0].gen_mode == MODE_FIRST_FRAME
+
+    # 角色组混入已不存在的残留 id（归一化的漏网场景）：同样不允许默认参考图档。
+    project.character_ids = [str(with_asset.id), "999999"]
+    db.commit()
+    service.save_shots(project.id, [_shot({"gen_mode": ""})])
+    assert service.shots_of(project.id)[0].gen_mode == MODE_FIRST_FRAME
+
+
 # ---- 首帧入队 --------------------------------------------------------------
 
 
@@ -1539,6 +1569,22 @@ def test_script_inputs_carry_character_profiles(db):
     # 没选角色的项目：键还在（流程声明要求闭合），值是空串，模板整段不渲染。
     plain = _project(db)
     assert _service(db)._characters_note(plain) == ""
+
+
+def test_characters_note_announces_reference_default_only_when_fully_assetized(db):
+    assetized = _character(db, "老贾", asset_id="asset-20260720211757-qnrdr")
+    plain = _character(db, "老林")
+    service = _service(db)
+
+    full_note = service._characters_note(
+        service.get_project(_project(db, character_ids=[str(assetized.id)]).id)
+    )
+    assert "gen_mode 一律填 reference" in full_note
+
+    # 只配了一个角色时不给这条约定：模型若照着标 reference，缺素材的镜头会被整批拒。
+    mixed = _project(db, character_ids=[str(assetized.id), str(plain.id)])
+    mixed_note = service._characters_note(service.get_project(mixed.id))
+    assert "gen_mode 一律填 reference" not in mixed_note
 
 
 def test_characters_note_mentions_voiced_cast_and_voice_map_resolves(db):

@@ -43,7 +43,8 @@
   不出现工牌、姓名牌、品牌 logo（方舟隐私审核会拒）；
 - 无台词镜头在 `video_prompt` 写明「人物不说话，嘴唇保持闭合」，防模型凭空对口型；
 - 镜头上限 12（与 `VIDEO_MAX_SHOTS` 同闸门），`gen_mode` 只收
-  `first_frame` / `reference` / `t2v`。
+  `first_frame` / `reference` / `t2v`；字段可空，不传或给 `null` 时走项目智能
+  默认——角色组全员配了方舟人像素材则落 `reference`，否则落 `first_frame`。
 
 ## 关键取舍
 

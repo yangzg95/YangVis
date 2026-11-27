@@ -380,6 +380,16 @@ class VideoService:
                 f"4. 已有 {voiced} 个角色配置了专属音色，对话感可以更足：多用短句交锋，"
                 "避免大段单人独白；同一个角色的说话方式要贴住他的人设。"
             )
+        # 与 _cast_fully_assetized 同口径内联判定（cast 已在手，不再多查一次库）：
+        # 只有整组都能走素材引用时才告诉模型标 reference，缺一个就让它守首帧档。
+        if len(cast) == len(ids) and all(
+            str(row.asset_id or "").strip() for row in cast.values()
+        ):
+            lines.append(
+                "生成方式约定：本片角色均已配置方舟虚拟人像素材（视频模型可直接引用、"
+                "无需出首帧），角色出场的镜头 gen_mode 一律填 reference；没有角色出场的"
+                "纯空镜/字卡镜头按第 8 条规则自行选择。"
+            )
         return "\n".join(lines) + "\n\n"
 
     def _cast_voice_map(self, project: VideoProject) -> Dict[str, str]:
@@ -429,6 +439,31 @@ class VideoService:
                 continue
             refs.append(ark.asset_uri(row.asset_id) if row.asset_id else str(row.rel_path or ""))
         return [item for item in refs if item]
+
+    def _cast_fully_assetized(self, project: VideoProject) -> bool:
+        """角色组非空、没有缺失角色、且每个角色都配了方舟人像素材 ID。
+
+        与 :meth:`_default_gen_mode`、角色段落里的档位指引同一份判定，三处口径
+        必须一致：任何一个角色没配上素材，参考图档就有镜头要回退发本地真人图，
+        不能宣称「整组都能走素材」。
+        """
+        ids = [str(item) for item in (project.character_ids or [])]
+        if not ids:
+            return False
+        cast = self._characters().characters_for(ids)
+        if len(cast) != len(ids):
+            return False
+        return all(str(row.asset_id or "").strip() for row in cast.values())
+
+    def _default_gen_mode(self, project: VideoProject) -> str:
+        """新镜头没显式带生成方式时的项目级默认。
+
+        角色组全员配了人像素材时默认参考图档：这条链路只发 ``asset://`` 引用、
+        不发本地真人形象图，绕开 Seedance 的真人脸审核。其余情况（没选角色、
+        角色被删、任一角色没配素材）一律回首帧档——参考图档没有可用参考图会在
+        渲染时整批被拒，默认值必须保证新镜头落下来就能渲。
+        """
+        return MODE_REFERENCE if self._cast_fully_assetized(project) else MODE_FIRST_FRAME
 
     # -- 模型门槛 -------------------------------------------------------------
 
@@ -850,7 +885,7 @@ class VideoService:
             row.gen_mode = (
                 item.get("gen_mode")
                 if item.get("gen_mode") in VIDEO_GEN_MODES
-                else MODE_FIRST_FRAME
+                else self._default_gen_mode(project)
             )
             row.material_ids = [
                 str(ref) for ref in (item.get("material_ids") or []) if str(ref) in known_ids
