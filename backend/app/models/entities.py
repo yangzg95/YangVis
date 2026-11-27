@@ -1207,6 +1207,9 @@ class VideoCharacter(Base):
     # ``asset://`` 前缀由渲染侧现拼）。Seedance 拒收含真人面孔的输入图，这类过审的
     # 人像素材是唯一的替代通道；空串 = 没有素材，渲染仍走形象图。
     asset_id: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    # 角色专属音色 ID（TTS 的 voice/speaker）：对白里该角色的台词按这个音色合成，
+    # 空串 = 没配，退回项目渲染参数里的统一音色。各家 TTS 音色字表不同，不做枚举。
+    voice_id: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     mime: Mapped[str] = mapped_column(String(64), nullable=False)
     size: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     rel_path: Mapped[str] = mapped_column(String(512), nullable=False)

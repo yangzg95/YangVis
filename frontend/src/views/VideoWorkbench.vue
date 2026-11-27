@@ -336,9 +336,9 @@
                 <a-form-item label="台词">
                   <a-textarea
                     v-model:value="current.dialogue"
-                    :rows="2"
+                    :rows="3"
                     :maxlength="512"
-                    placeholder="这一镜说的话；开了 TTS 配音后会按它逐句合成"
+                    placeholder="这一镜说的话。角色对话每行写「角色名：台词」，如：林小夏：准备好了吗？；不带前缀的行按旁白处理"
                     @change="markShotDirty"
                   />
                   <!-- 编辑期预检：把 atempo 失败从成片阶段提前到写台词这一刻，预估口径见 ttsCheck。 -->
@@ -356,9 +356,11 @@
                       :disabled="!current.dialogue.trim()"
                       @click="onPreviewTts"
                     >
-                      <SoundOutlined /> {{ ttsPlaying ? '停止试听' : '试听这句' }}
+                      <SoundOutlined /> {{ ttsPlaying ? '停止试听' : '试听首句' }}
                     </a-button>
-                    <span class="hint">真合成一句，会产生极少量计费；音色用渲染参数里的配置，留空走服务端默认。</span>
+                    <span class="hint">
+                      真合成一句，会产生极少量计费；角色行用人物库里该角色的专属音色，其余用渲染参数的统一音色。
+                    </span>
                   </div>
                 </a-form-item>
               </div>
@@ -681,6 +683,25 @@
                     style="margin-top: 8px"
                     @change="dirtyProject = true"
                   />
+                  <div v-if="params.tts_enabled" class="tts-speed-row">
+                    <span class="tts-speed-label">配音语速</span>
+                    <a-radio-group
+                      v-model:value="params.tts_speed"
+                      size="small"
+                      button-style="solid"
+                      @change="dirtyProject = true"
+                    >
+                      <a-radio-button :value="0.95">舒缓</a-radio-button>
+                      <a-radio-button :value="1.0">标准</a-radio-button>
+                      <a-radio-button :value="1.1">明快</a-radio-button>
+                      <a-radio-button :value="1.2">急促</a-radio-button>
+                    </a-radio-group>
+                    <span class="hint">整片统一倍率，角色专属音色同样生效；台词超槽位时另按上限兜底加速。</span>
+                  </div>
+                  <div v-if="params.tts_enabled" class="hint tts-cast-hint">
+                    角色对话：台词以「角色名：说的话」开头时按人物库中该角色的专属音色合成，
+                    没配专属音色的角色与无前缀旁白走上面的统一音色。
+                  </div>
                   <a-alert
                     v-if="params.tts_enabled && !ttsReady"
                     type="warning"
@@ -1282,7 +1303,15 @@ import { saveTextFile } from '@/utils/download'
 import { blobErrorMessage, errorText } from '@/utils/errors'
 import { fmtElapsed, fmtSize, runStatusColor, runStatusText } from '@/utils/format'
 import { createPollLoop } from '@/utils/polling'
-import { buildAss, buildDialogueSrt, buildSrt, dialogueCues, subtitleCues } from '@/utils/videoSubtitles'
+import {
+  buildAss,
+  buildDialogueSrt,
+  buildSrt,
+  dialogueCues,
+  dialogueTurns,
+  stripSpeakerLabels,
+  subtitleCues,
+} from '@/utils/videoSubtitles'
 
 // 短视频工作台：左边分镜（顺序即成片顺序）、中间两套提示词与全片参数、右边竖屏预览。
 //
@@ -1363,6 +1392,8 @@ const params = reactive<VideoParams>({
   image_size: '2K',
   tts_enabled: false,
   tts_voice: '',
+  // 1.0 = 原速；可选 0.95-1.3，后端在 ffmpeg 侧统一 atempo，两种 TTS 协议同口径。
+  tts_speed: 1.0,
   // 与后端 VideoParams 默认一致：同场景自动衔接默认开，接不上的镜头自己渲。
   chain_clips: true,
 })
@@ -2303,13 +2334,16 @@ let ttsAudio: HTMLAudioElement | null = null
 let ttsObjectUrl = ''
 
 function speechEstimateSeconds(text: string): number {
-  const chars = (text || '').replace(/\s/g, '').length
+  // 说话人前缀（「林小夏：」）不发音，先摘掉再数字数。
+  const spoken = stripSpeakerLabels(text)
+  const chars = spoken.replace(/\s/g, '').length
   return chars / TTS_ESTIMATE_RATE
 }
 
 /** 台词时长预检：放得下 / 需要加速 / 必然失败三档，把成片阶段的失败提前到编辑期。 */
 function ttsCheck(shot: VideoShot): { level: 'ok' | 'warn' | 'danger'; text: string } {
-  const est = speechEstimateSeconds(shot.dialogue)
+  // 基准语速先折进去：1.1 倍速下同样字数占的槽位更短。
+  const est = speechEstimateSeconds(shot.dialogue) / (params.tts_speed || 1)
   const slot = shot.duration_s || 0
   if (est <= slot) {
     return { level: 'ok', text: `预估配音约 ${est.toFixed(1)} 秒，镜头槽位 ${slot} 秒，放得下（预估值，实际以合成为准）` }
@@ -2347,14 +2381,23 @@ async function onPreviewTts() {
     stopTtsPreview()
     return
   }
-  const text = current.value.dialogue.trim()
-  if (!text) return
+  const raw = current.value.dialogue.trim()
+  if (!raw) return
+  // 多轮对白只试听第一句：按项目角色组解析说话人，命中专属音色就用它，
+  // 旁白与未配音色的角色退项目统一音色（与后端快照同一套前缀约定）。
+  const cast = characters.value.filter((item) => castIds.value.includes(String(item.id)))
+  const first = dialogueTurns(raw, cast)[0]
+  const text = first?.text || stripSpeakerLabels(raw)
+  const voice =
+    (first?.speaker && cast.find((item) => item.name === first.speaker)?.voice_id) ||
+    params.tts_voice ||
+    ''
   // 记住发起时的镜头：请求要几秒，期间用户可能切走，回来的音频不能播在新镜头上。
   const shotId = current.value.id
   ttsLoading.value = true
   try {
     stopTtsPreview()
-    const blob = await videosApi.ttsPreview(text, params.tts_voice || '')
+    const blob = await videosApi.ttsPreview(text, voice)
     if (shotId !== current.value?.id) {
       // 已经切到别的镜头：还没建 object URL，blob 交给 GC，直接不播。
       return
@@ -3466,6 +3509,25 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 6px;
+}
+
+.tts-speed-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.tts-speed-label {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+.tts-cast-hint {
+  margin-top: 6px;
+  max-width: 560px;
 }
 
 .draft-hint {

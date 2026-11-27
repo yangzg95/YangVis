@@ -24,9 +24,9 @@ class StoryboardShot(BaseModel):
         default=5,
         ge=4,
         le=15,
-        description="单镜时长整数秒，硬区间 4-15；中文口播约 4.5 字/秒，"
-        "dialogue 非空时字数应≈duration_s×4.5（5 秒约 18-22 字），"
-        "纯空镜台词留空时 4-8 秒即可。",
+        description="单镜时长整数秒，硬区间 4-15，优先 4-8 秒短镜、别用长镜凑总时长；"
+        "中文口播约 4.5 字/秒，dialogue 非空时字数应≈duration_s×4.5（5 秒约 20-22 字），"
+        "纯空镜台词留空时 4-6 秒即可。",
     )
     scene: str = Field(
         default="",
@@ -53,7 +53,9 @@ class StoryboardShot(BaseModel):
     dialogue: str = Field(
         default="",
         max_length=512,
-        description="这一镜的台词；没有真人说话留空字符串，开 TTS 时该镜就是静音段。",
+        description="这一镜的台词；没有真人说话留空字符串，开 TTS 时该镜就是静音段。"
+        "角色对话每行以「角色名：台词」开头（角色名必须与项目角色组里的名字逐字一致），"
+        "同一镜多人对话每行一轮；不带前缀的行按旁白处理，「旁白：」前缀也会被识别。",
     )
     on_screen_text: str = Field(
         default="",

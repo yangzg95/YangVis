@@ -64,6 +64,8 @@ export interface VideoParams {
   tts_enabled: boolean
   /** 音色 ID；空串表示用服务端 TTS_DEFAULT_VOICE。 */
   tts_voice: string
+  /** 全片配音基准语速倍率（0.9-1.3），1.0 原速；角色音色之外的节奏开关。 */
+  tts_speed: number
   /** 尾帧链式渲染：上一镜尾帧作为下一镜首帧，镜间画面物理连续；只在相邻两镜 scene_key 相同时发生。 */
   chain_clips: boolean
 }

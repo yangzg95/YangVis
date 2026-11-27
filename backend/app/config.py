@@ -326,6 +326,9 @@ class Settings(BaseSettings):
     TTS_MAX_ATEMPO: float = 1.6
     # 配音轨统一重采样到这个采样率再编码 AAC，避免各句 mp3 采样率不一致。
     TTS_SAMPLE_RATE: int = 44100
+    # 同一镜里多轮角色对白之间的停顿（秒）：给对话留出换气口，不然两句人声首尾
+    # 粘在一起像抢答。只作用于一镜多轮的拼接，单句镜头不受影响。
+    TTS_TURN_GAP_S: float = 0.22
 
     # MCP 集成端点（把短视频分镜的读写能力暴露给外部 AI agent）。
     # 留空 = 不挂载 MCP server，/api/mcp-integration 路径整体不存在，默认关闭；

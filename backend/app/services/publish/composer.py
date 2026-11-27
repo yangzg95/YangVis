@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -89,9 +90,15 @@ class VoiceoverLine:
 
 @dataclass(frozen=True)
 class VoiceoverPlan:
-    """一次成片的全部配音句；顺序即镜头顺序，空句（无台词的镜头）不该出现在这里。"""
+    """一次成片的全部配音句；顺序即镜头顺序，空句（无台词的镜头）不该出现在这里。
+
+    ``speed`` 是全片基准语速倍率（项目渲染参数 ``tts_speed``）：每一句都先按它
+    atempo，再叠「超槽位」的兜底加速，两者取大而不是相乘——总倍率仍受
+    ``TTS_MAX_ATEMPO`` 约束，不会因为开了快语速就把超速失败线悄悄放松。
+    """
 
     lines: Sequence[VoiceoverLine]
+    speed: float = 1.0
 
 
 def ffmpeg_exe() -> str:
@@ -595,6 +602,80 @@ async def _concat_styled(
     logger.info("ffmpeg styled concat ok: clips=%s out=%s", count, out_path.name)
 
 
+def _atempo_chain(factor: float) -> str:
+    """拼 atempo 滤镜串。单级 atempo 只收 0.5-2.0 的倍率，超了拆成两级等比相乘。
+
+    现有口径下基准语速最多 1.3、兜底加速封顶 1.6，单级足够；拆分只是给将来
+    调参留的保险，让这个函数对任何正倍率都产出合法滤镜。
+    """
+    if factor <= 2.0:
+        return f"atempo={factor:.4f}"
+    each = math.sqrt(factor)
+    return f"atempo={each:.4f},atempo={each:.4f}"
+
+
+async def concat_turns(
+    exe: str,
+    paths: Sequence[Path],
+    out_path: Path,
+    *,
+    gap_s: float,
+) -> None:
+    """把同一镜里多轮角色对白拼成一条 mp3，轮次之间插 ``gap_s`` 秒静音。
+
+    合成器的时间轴只认「一个镜头一个音频文件」，所以多轮对白在 runner 里先并成
+    一条槽位音频再进 :func:`build_voiceover`。静音用滤镜源 ``anullsrc`` 现造，不
+    需要额外输入文件；各轮先统一采样率与声道，再走 concat 滤镜重编码成 mp3。
+    单轮不需要重编码，调用方应直接用原文件而不是进这个函数。
+    """
+    if len(paths) < 2:
+        raise PublishComposeError("对白拼接至少需要两段音频")
+    gap = max(0.0, float(gap_s))
+    filters: list[str] = []
+    timeline: list[str] = []
+    for index, path in enumerate(paths):
+        if not path.is_file():
+            raise PublishComposeError(f"第 {index + 1} 轮对白文件不存在：{path.name}")
+        filters.append(
+            f"[{index}:a]aresample={settings.TTS_SAMPLE_RATE},"
+            f"aformat=channel_layouts=stereo[a{index}]"
+        )
+        timeline.append(f"[a{index}]")
+        if index < len(paths) - 1:
+            label = f"gap{index}"
+            filters.append(
+                f"anullsrc=channel_layout=stereo:sample_rate={settings.TTS_SAMPLE_RATE},"
+                f"atrim=0:{gap:.3f}[{label}]"
+            )
+            timeline.append(f"[{label}]")
+    filters.append(
+        f"{''.join(timeline)}concat=n={len(timeline)}:v=0:a=1[joined]"
+    )
+    args = [
+        exe,
+        "-nostdin",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        *[item for path in paths for item in ("-i", str(path))],
+        "-filter_complex",
+        ";".join(filters),
+        "-map",
+        "[joined]",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        _AUDIO_BITRATE,
+        str(out_path),
+    ]
+    code, stderr = await _run_ffmpeg(args, stage="对白拼接")
+    if code != 0 or not _output_ok(out_path):
+        detail = stderr.strip()[-_STERR_TAIL:] or f"退出码 {code}"
+        raise PublishComposeError(f"ffmpeg 对白拼接失败：{detail}")
+    logger.info("ffmpeg turns concatenated: turns=%s out=%s", len(paths), out_path.name)
+
+
 async def build_voiceover(
     exe: str,
     plan: VoiceoverPlan,
@@ -623,6 +704,8 @@ async def build_voiceover(
 
     line_count = len(plan.lines)
     lead_s = max(0.0, float(settings.VIDEO_AUDIO_LEAD_S))
+    # 项目渲染参数里的基准语速：每句都先按它走，超槽位时再与兜底加速取大。
+    baseline_speed = max(0.9, min(1.3, float(plan.speed or 1.0)))
     await _emit(
         progress,
         ComposeProgress("voiceover", 62, "正在检查各句配音的时长", 0, line_count),
@@ -664,16 +747,20 @@ async def build_voiceover(
             ),
         )
         chain = f"[{index}:a]"
+        factor = baseline_speed
         if duration_s - pad_s > _SLOT_TOLERANCE_S:
-            # atempo 只作用在人声本体上；槽位不足时先压到槽位内。
-            factor = duration_s / pad_s
-            if factor > settings.TTS_MAX_ATEMPO:
+            # atempo 只作用在人声本体上；槽位不足时先压到槽位内。失败线仍按槽位
+            # 倍率单独判，基准语速不放松这条线，只决定实际取值要不要再抬一档。
+            overflow = duration_s / pad_s
+            if overflow > settings.TTS_MAX_ATEMPO:
                 raise PublishComposeError(
                     f"第 {line.sort_order} 镜台词太长：配音约 {duration_s:.1f} 秒，镜头槽位只有 "
                     f"{pad_s:.1f} 秒，加速到上限 {settings.TTS_MAX_ATEMPO:g}x 仍放不下，"
                     "请删减该镜台词或加长镜头后重新合成"
                 )
-            chain += f"atempo={factor:.4f},"
+            factor = max(baseline_speed, overflow)
+        if abs(factor - 1.0) > 1e-6:
+            chain += f"{_atempo_chain(factor)},"
         chain += (
             f"apad,atrim=0:{pad_s:.3f},aresample={settings.TTS_SAMPLE_RATE},"
             f"aformat=channel_layouts=stereo[s{index}]"

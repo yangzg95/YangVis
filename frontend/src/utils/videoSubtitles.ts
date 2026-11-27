@@ -38,9 +38,63 @@ export function subtitleCues(shots: VideoShot[]): ShotCue[] {
   return cuesFrom(shots, (shot) => shot.on_screen_text || '')
 }
 
-/** 按台词（TTS 配音源文本）构建 cue，用来导出配音校对用的 SRT。 */
+/** 说话人前缀形状：「林小夏：你好」/「林小夏: 你好」，名字限 32 字且自身不含冒号。 */
+const SPEAKER_RE = /^\s*([^：:]{1,32}?)[：:]\s*(.+?)\s*$/
+const NARRATOR_LABELS = new Set(['旁白', '解说', '画外音', '叙述者', '旁白音'])
+
+export interface DialogueTurn {
+  /** 说话角色名；null = 旁白（含显式「旁白：」与认不出前缀的整行）。 */
+  speaker: string | null
+  text: string
+}
+
+/**
+ * 与后端 services/videos/dialogue.py 同一套约定：命中本项目角色名才算角色轮次，
+ * 显式旁白条目摘标签，认不出的前缀整行保留，避免把含冒号的旁白切掉。
+ */
+export function dialogueTurns(
+  text: string,
+  cast: { name: string; voice_id?: string }[] = [],
+): DialogueTurn[] {
+  const names = new Set(cast.map((item) => item.name))
+  const turns: DialogueTurn[] = []
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line) continue
+    const match = line.match(SPEAKER_RE)
+    if (match) {
+      const name = match[1].trim()
+      const body = match[2].trim()
+      if (body && names.has(name)) {
+        turns.push({ speaker: name, text: body })
+        continue
+      }
+      if (body && NARRATOR_LABELS.has(name)) {
+        turns.push({ speaker: null, text: body })
+        continue
+      }
+    }
+    turns.push({ speaker: null, text: line })
+  }
+  return turns
+}
+
+/** 宽松摘掉每行说话人前缀：字幕与字数估算里「林小夏：」本来就不该显示/发音。 */
+export function stripSpeakerLabels(text: string): string {
+  return String(text || '')
+    .split(/\r?\n/)
+    .map((raw) => {
+      const line = raw.trim()
+      const match = line.match(SPEAKER_RE)
+      return match && match[2].trim() ? match[2].trim() : line
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
+/** 按台词（TTS 配音源文本）构建 cue，用来导出配音校对用的 SRT；说话人前缀不进字幕。 */
 export function dialogueCues(shots: VideoShot[]): ShotCue[] {
-  return cuesFrom(shots, (shot) => shot.dialogue || '')
+  return cuesFrom(shots, (shot) => stripSpeakerLabels(shot.dialogue || ''))
 }
 
 /** 秒 → 「HH:MM:SS,mmm」（SRT）或「H:MM:SS.cc」（ASS，百分秒）。 */

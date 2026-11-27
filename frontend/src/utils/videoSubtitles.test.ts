@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { buildAss, buildSrt, subtitleCues } from '@/utils/videoSubtitles'
+import {
+  buildAss,
+  buildDialogueSrt,
+  buildSrt,
+  dialogueTurns,
+  stripSpeakerLabels,
+  subtitleCues,
+} from '@/utils/videoSubtitles'
 import type { VideoShot } from '@/api'
 
 /** 只填了字幕导出用得上的三列，其余按后端默认值补齐。 */
@@ -71,5 +78,50 @@ describe('buildAss', () => {
 
   it('换行转成 \\N，不把一条 cue 拆成两行破坏文件结构', () => {
     expect(buildAss([shot({ on_screen_text: '上句\n下句' })])).toContain('Default,0,0,0,上句\\N下句')
+  })
+})
+
+describe('dialogueTurns', () => {
+  const cast = [
+    { name: '林小夏', voice_id: 'zh_female_x' },
+    { name: '老周', voice_id: '' },
+  ]
+
+  it('识别全角/半角冒号的角色轮次，保序并丢弃空行', () => {
+    expect(dialogueTurns('林小夏：走吗？\n\n老周: 等一下。', cast)).toEqual([
+      { speaker: '林小夏', text: '走吗？' },
+      { speaker: '老周', text: '等一下。' },
+    ])
+  })
+
+  it('认不出的前缀整行按旁白保留，绝不切掉含冒号的台词', () => {
+    expect(dialogueTurns('注意：这个细节很关键', cast)).toEqual([
+      { speaker: null, text: '注意：这个细节很关键' },
+    ])
+  })
+
+  it('显式旁白条目摘掉标签，空文本返回空数组', () => {
+    expect(dialogueTurns('旁白：天亮了', cast)).toEqual([{ speaker: null, text: '天亮了' }])
+    expect(dialogueTurns('', cast)).toEqual([])
+  })
+})
+
+describe('stripSpeakerLabels', () => {
+  it('逐行摘掉说话人前缀并保留换行顺序', () => {
+    expect(stripSpeakerLabels('林小夏：你好\n旁白：天亮了\n普通旁白')).toBe(
+      '你好\n天亮了\n普通旁白',
+    )
+  })
+
+  it('没有前缀的文本原样返回', () => {
+    expect(stripSpeakerLabels('一句普通旁白')).toBe('一句普通旁白')
+  })
+})
+
+describe('台词 SRT', () => {
+  it('说话人前缀不进字幕文件', () => {
+    const text = buildDialogueSrt([shot({ duration_s: 5, dialogue: '林小夏：准备好了吗？' })])
+    expect(text).toContain('准备好了吗？')
+    expect(text).not.toContain('林小夏')
   })
 })

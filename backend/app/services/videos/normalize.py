@@ -14,6 +14,8 @@ import math
 import re
 from typing import Any, Dict, List, Optional
 
+from app.services.videos.dialogue import strip_speaker_labels
+
 # 一镜最多这么多条：模型给超了是它没数过镜数，留着后面的镜头既挤掉前面的排序，
 # 又让用户以为分镜就是这么多。
 MAX_SHOTS_FROM_MODEL = 40
@@ -30,6 +32,9 @@ DIALOGUE_CPS = 4.5
 # 闸门（``settings.TTS_MAX_ATEMPO``，现值 1.6）紧：那边是「还能听」的下限，
 # 这里是「还像人说话」的下限，落库时按后者留余量，用户在工作台里再改宽是他的事。
 VOICE_MAX_TEMPO = 1.3
+# 目标槽位相对自然口播时长留的余量：台词说完后只留这一档呼吸口，压掉长篇静帧尾巴。
+# 成片「节奏慢」的主要来源不是语速，而是槽位比台词长出一大截、后半段静音＋静帧。
+DIALOGUE_SLOT_HEADROOM = 1.12
 
 # 标点不占发音时间，但按字符数算语速时它们会被当成字，所以先摘掉。
 _NON_SPEECH_RE = re.compile(r"[\s,.;:!?'\"，。、；：！？「」『』“”‘’（）()【】《》\-—~·]")
@@ -40,23 +45,32 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 
 def spoken_char_count(text: str) -> int:
-    """这一句真要念出来的字数：空白与标点不算。"""
-    return len(_NON_SPEECH_RE.sub("", str(text or "")))
+    """这一句真要念出来的字数：空白与标点不算，说话人前缀（``林小夏：``）也不算。"""
+    return len(_NON_SPEECH_RE.sub("", strip_speaker_labels(text)))
 
 
 def fit_duration_s(dialogue: str, duration_s: int) -> int:
-    """台词念不完时把这一镜的时长抬上去，抬不动就维持原样。
+    """按台词把镜头时长双向收口到口播节奏，落进 4-15 秒的硬区间。
 
-    分镜师给的字数与秒数经常对不上（它不会数自己的字）。槽位不够时合成侧要么把人声
-    加速到听感可接受的上限之外、要么直接失败，两种都发生在用户点「成片」之后，而不是
-    这里——所以缺的秒数在这一层就补掉，让落库的时长本来就是能念完的。
-    只抬不压：台词少于下限是节奏留白，不该由代码替用户剪掉画面。
+    分镜师给的字数与秒数经常对不上（它不会数自己的字），两个方向都在这里修掉：
+
+    * 台词念不完（槽位比自然口播时长短到要超速）就**抬**到最低可接受秒数，不然合成
+      侧要么把人声加速到听感上限之外、要么直接失败——那是用户点「成片」之后才炸的错；
+    * 台词撑不起模型给的长槽位就**压**到自然口播时长加一档呼吸余量：成片「节奏慢」
+      的主因就是这类镜头后半段的静音＋静帧，留白不该默认留十几秒。
+
+    只作用于模型产出的落库环节；工作台手改的镜头只走 ``clamp_shot_duration``，
+    用户亲手定的秒数不被代码剪。无台词的纯空镜原样返回，4-8 秒是提示词侧的约定。
     """
     chars = spoken_char_count(dialogue)
     if not chars:
         return duration_s
-    needed = math.ceil(chars / DIALOGUE_CPS / VOICE_MAX_TEMPO)
-    return max(duration_s, min(SHOT_MAX_S, needed))
+    natural_s = chars / DIALOGUE_CPS
+    minimum_s = math.ceil(natural_s / VOICE_MAX_TEMPO)
+    target_s = math.ceil(natural_s * DIALOGUE_SLOT_HEADROOM)
+    # 先保底能念完（抬），再向口播时长收口（压），最后夹进生成端硬区间。
+    fitted = min(max(int(duration_s), minimum_s), target_s)
+    return max(SHOT_MIN_S, min(SHOT_MAX_S, fitted))
 
 
 def clamp_shot_duration(seconds: Any) -> int:

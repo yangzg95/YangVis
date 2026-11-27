@@ -8,6 +8,7 @@ uploads/。ffmpeg 二进制不在测试里真跑——合成器那层把 ``ffmpe
 from __future__ import annotations
 
 import asyncio
+import io
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,11 +26,16 @@ from app.models.entities import (
     MediaJob,
     ModelConfig,
     PublishJob,
+    VideoCharacter,
     VideoProject,
     VideoShot,
     WorkflowRun,
 )
 from app.models.schemas import CurrentUser, ModelPurpose
+from app.services.characters import service as character_service
+from app.services.characters import store as character_store
+from app.services.characters.service import CharacterService
+from app.services.characters.store import store_character_image
 from app.services.materials import store as material_store
 from app.services.media import (
     BIZ_VIDEO_SHOT,
@@ -92,11 +98,16 @@ def media_dir(tmp_path, monkeypatch):
         PUBLISH_COMPOSE_TIMEOUT=30.0,
         VIDEO_MAX_SHOTS=real_settings.VIDEO_MAX_SHOTS,
         VIDEO_MAX_PROMPT_CHARS=real_settings.VIDEO_MAX_PROMPT_CHARS,
+        # 角色组归一与人物库建档闸门各读一项配额，夹具里显式给真配置的值。
+        CHARACTER_MAX_PER_PROJECT=real_settings.CHARACTER_MAX_PER_PROJECT,
+        CHARACTER_MAX_PER_OWNER=real_settings.CHARACTER_MAX_PER_OWNER,
+        CHARACTER_TRASH_TTL_SECONDS=real_settings.CHARACTER_TRASH_TTL_SECONDS,
         # 配音链路新读的几项：夹具里显式给值，缺一个就会把测试写进真实 uploads/
         # 或在滤镜构建时 AttributeError。
         TTS_DEFAULT_VOICE="",
         TTS_MAX_ATEMPO=1.6,
         TTS_SAMPLE_RATE=44100,
+        TTS_TURN_GAP_S=real_settings.TTS_TURN_GAP_S,
         # 拼接层的观感档位按服务端默认给（淡入淡出 + 缓推 + 配音提前），需要验老
         # 的硬切直拼契约时用 hard_cut 夹具归零，而不是在这里写死 0。
         VIDEO_TRANSITION_S=real_settings.VIDEO_TRANSITION_S,
@@ -109,6 +120,9 @@ def media_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(video_service, "settings", fake)
     monkeypatch.setattr(runner, "settings", fake)
     monkeypatch.setattr(composer, "settings", fake)
+    # 角色夹具走人物库自己的落盘与配额模块，不替换会写进真实 uploads/。
+    monkeypatch.setattr(character_store, "settings", fake)
+    monkeypatch.setattr(character_service, "settings", fake)
     return tmp_path
 
 
@@ -889,9 +903,32 @@ def _shots_with_dialogue(db, project_id: int, texts: list[str]) -> list[VideoSho
     return _service(db).shots_of(project_id)
 
 
-def _enable_tts(db, project: VideoProject, voice: str = "zh_female_1") -> None:
-    project.params = {**project.params, "tts_enabled": True, "tts_voice": voice}
+def _enable_tts(db, project: VideoProject, voice: str = "zh_female_1", **params) -> None:
+    project.params = {**project.params, "tts_enabled": True, "tts_voice": voice, **params}
     db.commit()
+
+
+def _cast_character(db, name: str, *, voice_id: str = "") -> VideoCharacter:
+    """项目角色组里的一个真实角色（走人物库建档，rel_path 落在临时媒体目录）。"""
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (320, 420), (40, 60, 90)).save(buffer, "PNG")
+    stored = store_character_image(OWNER, buffer.getvalue())
+    return CharacterService(db, OWNER).create(
+        name=name,
+        persona="测试角色",
+        outfit="测试穿搭",
+        features="测试特色",
+        stored=stored,
+        voice_id=voice_id,
+    )
+
+
+def _project_with_cast(db, character_ids: list[str]) -> VideoProject:
+    project = _project(db)
+    _service(db).update_project(project.id, character_ids=character_ids)
+    return _service(db).get_project(project.id)
 
 
 def _all_clips_with_dialogue(db, project_id: int, texts: list[str]) -> list[VideoShot]:
@@ -966,12 +1003,20 @@ def test_compose_tts_snapshot_keeps_only_spoken_shots(db):
     snapshot = job.request["tts"]
     assert snapshot["enabled"] is True
     assert snapshot["voice"] == "zh_female_1"
+    assert snapshot["speed"] == 1.0
     assert snapshot["model_name"] == "tts-unit-test"
     # 无台词的第二镜不进快照；起点按镜头时间轴（每镜 5 秒）累加。
     assert [line["sort_order"] for line in snapshot["lines"]] == [1, 3]
     assert [line["start_s"] for line in snapshot["lines"]] == [0, 10]
     assert [line["duration_s"] for line in snapshot["lines"]] == [5, 5]
-    assert [line["text"] for line in snapshot["lines"]] == ["第一句", "第三句"]
+    # 无角色前缀的台词归旁白轮次，音色留空给 runner 退项目默认。
+    assert [
+        [(turn["speaker"], turn["text"], turn["voice"]) for turn in line["turns"]]
+        for line in snapshot["lines"]
+    ] == [
+        [(None, "第一句", "")],
+        [(None, "第三句", "")],
+    ]
 
 
 def test_compose_without_tts_has_no_tts_key(db):
@@ -981,6 +1026,53 @@ def test_compose_without_tts_has_no_tts_key(db):
     job = _service(db).compose_publish(project.id)
 
     assert "tts" not in job.request
+
+
+def test_compose_tts_snapshot_maps_named_turns_to_character_voices(db):
+    lin = _cast_character(db, "林小夏", voice_id="zh_female_lin")
+    zhou = _cast_character(db, "老周", voice_id="")  # 没配音色：键存在、值空串
+    project = _project_with_cast(db, [str(lin.id), str(zhou.id)])
+    rows = _all_clips_with_dialogue(
+        db,
+        project.id,
+        [
+            "林小夏：准备好了吗？\n老周：走吧。",
+            "旁白：他们出发了",
+            "注意：这是一句含冒号的旁白",
+        ],
+    )
+    _tts_config(db)
+    _enable_tts(db, project)
+
+    job = _service(db).compose_publish(project.id)
+    lines = job.request["tts"]["lines"]
+
+    first, second, third = [line["turns"] for line in lines]
+    assert [(t["speaker"], t["text"], t["voice"]) for t in first] == [
+        ("林小夏", "准备好了吗？", "zh_female_lin"),
+        ("老周", "走吧。", ""),
+    ]
+    # 显式旁白条目摘掉标签走默认音色；认不出的前缀整句保留，不切台词。
+    assert second == [{"speaker": None, "text": "他们出发了", "voice": ""}]
+    assert third == [{"speaker": None, "text": "注意：这是一句含冒号的旁白", "voice": ""}]
+    assert [line["sort_order"] for line in lines] == [1, 2, 3]
+
+
+def test_compose_tts_snapshot_carries_speed_and_clamps_dirty_values(db):
+    project = _project(db)
+    _all_clips_with_dialogue(db, project.id, ["一句台词"])
+    _tts_config(db)
+    _enable_tts(db, project, tts_speed=1.15)
+    first = _service(db).compose_publish(project.id)
+    assert first.request["tts"]["speed"] == 1.15
+
+    # 同一项目同时只准一条活跃作业：先把第一条收成终态再入第二条。
+    first.status = PUBLISH_SUCCEEDED
+    db.commit()
+    # 脏数据夹回 0.9-1.3 区间，不让怪倍率进 ffmpeg。
+    project.params = {**project.params, "tts_speed": 9.9}
+    db.commit()
+    assert _service(db).compose_publish(project.id).request["tts"]["speed"] == 1.3
 
 
 # ---- TTS 执行体 --------------------------------------------------------------
@@ -1027,6 +1119,127 @@ def test_runner_synthesizes_lines_and_passes_voiceover_plan(db, monkeypatch):
         "current": 2,
         "total": 2,
     }
+
+
+def test_runner_synthesizes_each_turn_with_character_voice_and_concats(db, monkeypatch):
+    lin = _cast_character(db, "林小夏", voice_id="zh_female_lin")
+    zhou = _cast_character(db, "老周", voice_id="zh_male_zhou")
+    project = _project_with_cast(db, [str(lin.id), str(zhou.id)])
+    _all_clips_with_dialogue(
+        db,
+        project.id,
+        ["林小夏：你好\n老周：嗨", "旁白：转场了"],
+    )
+    _tts_config(db)
+    _enable_tts(db, project, tts_speed=1.1)
+    job = _service(db).compose_publish(project.id)
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_synthesize(config, *, text, voice, **kwargs):
+        calls.append((text, voice))
+        return MP4 + text.encode("utf-8")
+
+    combined: list[tuple[list[str], float]] = []
+
+    async def fake_concat(exe, paths, out_path, *, gap_s):
+        combined.append(([path.name for path in paths], gap_s))
+        out_path.write_bytes(MP4)
+
+    captured: dict = {}
+
+    async def fake_compose(sources, out_path: Path, voiceover=None, *, progress=None):
+        captured["plan"] = voiceover
+        out_path.write_bytes(MP4)
+
+    monkeypatch.setattr(runner.tts, "synthesize", fake_synthesize)
+    monkeypatch.setattr(runner, "concat_turns", fake_concat)
+    monkeypatch.setattr(runner, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(runner, "compose", fake_compose)
+
+    asyncio.run(runner.run_publish_job(db, job.id))
+
+    db.expire_all()
+    assert db.get(PublishJob, job.id).status == PUBLISH_SUCCEEDED
+    # 三轮 TTS：角色各用专属音色，显式旁白摘掉标签走项目默认音色。
+    assert calls == [
+        ("你好", "zh_female_lin"),
+        ("嗨", "zh_male_zhou"),
+        ("转场了", "zh_female_1"),
+    ]
+    # 只有第一镜多轮：拼一次并带轮间停顿；第二镜单轮直接用原 mp3，不重编码。
+    assert len(combined) == 1
+    assert combined[0] == (["line_00_00.mp3", "line_00_01.mp3"], real_settings.TTS_TURN_GAP_S)
+    plan = captured["plan"]
+    assert plan.speed == 1.1
+    assert [line.sort_order for line in plan.lines] == [1, 2]
+    assert plan.lines[0].path.name == "slot_00.mp3"
+    assert plan.lines[1].path.name == "line_01_00.mp3"
+
+
+def test_runner_accepts_legacy_text_snapshot_without_turns(db, monkeypatch):
+    """升级前入队的作业快照只有 text：包成单轮旁白，音色走项目默认，语速按 1.0。"""
+    project = _project(db)
+    _all_clips_with_dialogue(db, project.id, ["旧快照台词"])
+    _tts_config(db)
+    _enable_tts(db, project)
+    job = _service(db).compose_publish(project.id)
+    request = dict(job.request)
+    request["tts"] = {
+        "enabled": True,
+        "voice": "zh_female_1",
+        "model_config_id": request["tts"]["model_config_id"],
+        "model_name": "tts-unit-test",
+        "lines": [
+            {"sort_order": 1, "start_s": 0, "duration_s": 5, "text": "旧快照台词"}
+        ],
+    }
+    job.request = request
+    db.commit()
+
+    voices: list[str] = []
+
+    async def fake_synthesize(config, *, text, voice, **kwargs):
+        voices.append(voice)
+        return MP4 + text.encode("utf-8")
+
+    async def fake_compose(sources, out_path: Path, voiceover=None, *, progress=None):
+        assert [line.path.name for line in voiceover.lines] == ["line_00_00.mp3"]
+        assert voiceover.speed == 1.0
+        out_path.write_bytes(MP4)
+
+    monkeypatch.setattr(runner.tts, "synthesize", fake_synthesize)
+    monkeypatch.setattr(runner, "compose", fake_compose)
+
+    asyncio.run(runner.run_publish_job(db, job.id))
+
+    db.expire_all()
+    assert db.get(PublishJob, job.id).status == PUBLISH_SUCCEEDED
+    assert voices == ["zh_female_1"]
+
+
+def test_runner_falls_back_to_project_voice_when_character_has_none(db, monkeypatch):
+    lin = _cast_character(db, "林小夏")  # 没配专属音色
+    project = _project_with_cast(db, [str(lin.id)])
+    _all_clips_with_dialogue(db, project.id, ["林小夏：我先说"])
+    _tts_config(db)
+    _enable_tts(db, project)
+    job = _service(db).compose_publish(project.id)
+
+    voices: list[str] = []
+
+    async def fake_synthesize(config, *, text, voice, **kwargs):
+        voices.append(voice)
+        return MP4 + text.encode("utf-8")
+
+    async def fake_compose(sources, out_path: Path, voiceover=None, *, progress=None):
+        out_path.write_bytes(MP4)
+
+    monkeypatch.setattr(runner.tts, "synthesize", fake_synthesize)
+    monkeypatch.setattr(runner, "compose", fake_compose)
+
+    asyncio.run(runner.run_publish_job(db, job.id))
+    assert voices == ["zh_female_1"]
 
 
 def test_runner_fails_when_tts_config_disappeared(db, monkeypatch):
@@ -1298,6 +1511,108 @@ def test_build_voiceover_fails_when_speedup_exceeds_cap(
     with pytest.raises(PublishComposeError, match="第 1 镜台词太长"):
         asyncio.run(composer.build_voiceover("ffmpeg", plan, total_s=10.0, out_path=out))
     assert not out.exists()
+
+
+def test_build_voiceover_applies_baseline_speed_to_every_line(
+    tmp_path, monkeypatch, fake_ffmpeg, hard_cut
+):
+    plan = VoiceoverPlan(_voice_lines(tmp_path), speed=1.1)
+    out = tmp_path / "voiceover.m4a"
+    calls: list[list[str]] = []
+    # 都放得下槽位：没有兜底加速，只有基准语速一档 atempo。
+    monkeypatch.setattr(
+        composer.asyncio,
+        "create_subprocess_exec",
+        _routing_exec(calls, {"line_0.mp3": 3.0, "line_1.mp3": 4.0}),
+    )
+
+    asyncio.run(composer.build_voiceover("ffmpeg", plan, total_s=10.0, out_path=out))
+
+    graph = next(
+        argv[argv.index("-filter_complex") + 1]
+        for argv in calls
+        if "-filter_complex" in argv
+    )
+    assert "[0:a]atempo=1.1000,apad,atrim=0:5.000" in graph
+    assert "[1:a]atempo=1.1000,apad,atrim=0:5.000" in graph
+
+
+def test_build_voiceover_baseline_speed_does_not_relax_overflow_cap(
+    tmp_path, monkeypatch, fake_ffmpeg, hard_cut
+):
+    # 基准 1.1 + 第一句 9/5=1.8 倍超速：失败线仍按槽位倍率 1.6 判，作业明确失败。
+    plan = VoiceoverPlan(_voice_lines(tmp_path), speed=1.1)
+    out = tmp_path / "voiceover.m4a"
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        composer.asyncio,
+        "create_subprocess_exec",
+        _routing_exec(calls, {"line_0.mp3": 9.0, "line_1.mp3": 4.0}),
+    )
+
+    with pytest.raises(PublishComposeError, match="第 1 镜台词太长"):
+        asyncio.run(composer.build_voiceover("ffmpeg", plan, total_s=10.0, out_path=out))
+    assert not out.exists()
+
+
+def test_build_voiceover_takes_max_of_baseline_and_overflow(
+    tmp_path, monkeypatch, fake_ffmpeg, hard_cut
+):
+    # 8/5=1.6 倍超速，基准 1.1：取 1.6，而不是相乘出 1.76。
+    plan = VoiceoverPlan(_voice_lines(tmp_path), speed=1.1)
+    out = tmp_path / "voiceover.m4a"
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        composer.asyncio,
+        "create_subprocess_exec",
+        _routing_exec(calls, {"line_0.mp3": 8.0, "line_1.mp3": 4.0}),
+    )
+
+    asyncio.run(composer.build_voiceover("ffmpeg", plan, total_s=10.0, out_path=out))
+
+    graph = next(
+        argv[argv.index("-filter_complex") + 1]
+        for argv in calls
+        if "-filter_complex" in argv
+    )
+    assert "[0:a]atempo=1.6000,apad" in graph
+    assert "atempo=1.7600" not in graph
+
+
+def test_concat_turns_inserts_silence_gap_and_reencodes_mp3(
+    tmp_path, monkeypatch, fake_ffmpeg
+):
+    paths = []
+    for name in ("line_00_00.mp3", "line_00_01.mp3", "line_00_02.mp3"):
+        path = tmp_path / name
+        path.write_bytes(MP4)
+        paths.append(path)
+    out = tmp_path / "slot_00.mp3"
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        composer.asyncio, "create_subprocess_exec", _routing_exec(calls, {})
+    )
+
+    asyncio.run(
+        composer.concat_turns("ffmpeg", paths, out, gap_s=real_settings.TTS_TURN_GAP_S)
+    )
+
+    assert out.is_file()
+    argv = next(item for item in calls if "-filter_complex" in item)
+    graph = argv[argv.index("-filter_complex") + 1]
+    assert "[0:a]aresample=44100,aformat=channel_layouts=stereo[a0]" in graph
+    assert "anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:0.220[gap0]" in graph
+    assert "[a0][gap0][a1][gap1][a2]concat=n=5:v=0:a=1[joined]" in graph
+    assert argv[argv.index("-c:a") + 1] == "libmp3lame"
+
+
+def test_concat_turns_rejects_single_input(tmp_path, fake_ffmpeg):
+    path = tmp_path / "only.mp3"
+    path.write_bytes(MP4)
+    with pytest.raises(PublishComposeError, match="至少需要两段"):
+        asyncio.run(
+            composer.concat_turns("ffmpeg", [path], tmp_path / "out.mp3", gap_s=0.2)
+        )
 
 
 def test_compose_with_voiceover_runs_three_stage_pipeline(

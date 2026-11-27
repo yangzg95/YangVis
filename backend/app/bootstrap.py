@@ -554,6 +554,16 @@ def _retire_project_assets(column_names) -> None:
                 )
             )
         logger.info("added video_character.asset_id")
+    # 角色专属音色：存量角色没有音色，读到空串，配音退回项目统一音色，行为与升级前一致。
+    if character_cols and "voice_id" not in character_cols:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE video_character "
+                    "ADD COLUMN voice_id VARCHAR(128) NOT NULL DEFAULT ''"
+                )
+            )
+        logger.info("added video_character.voice_id")
 
     # 尾帧链式渲染：视频作业成功时转存上游返回的 last_frame_url，供下一镜当首帧。
     media_cols = column_names("media_job")

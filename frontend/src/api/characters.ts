@@ -30,6 +30,8 @@ export interface Character {
    * 输入图，过审的素材 id 是保住这张脸的替代通道；``asset://`` 前缀由后端在渲染时拼。
    */
   asset_id: string
+  /** 角色专属音色 ID（TTS voice/speaker）；空串 = 用项目统一音色。 */
+  voice_id: string
   mime: string
   size: number
   /** 站内可浏览地址；文件被挪走时为空串，按「形象图已丢失」呈现。 */
@@ -58,6 +60,7 @@ export interface CharacterTrashItem {
   outfit: string
   features: string
   asset_id: string
+  voice_id: string
   mime: string
   size: number
   url: string
@@ -81,6 +84,8 @@ export interface CharacterFormPayload {
   features?: string
   /** 人像素材 id；建档时空着即可，后面在编辑里补。 */
   asset_id?: string
+  /** 角色专属音色 ID；空串/不传 = 用项目统一音色。 */
+  voice_id?: string
 }
 
 export interface CharacterUsageProject {
@@ -112,6 +117,7 @@ export const charactersApi = {
     if (form.outfit) fd.append('outfit', form.outfit)
     if (form.features) fd.append('features', form.features)
     if (form.asset_id) fd.append('asset_id', form.asset_id)
+    if (form.voice_id) fd.append('voice_id', form.voice_id)
     return request<Character>({
       url: '/office/characters',
       method: 'POST',
@@ -129,29 +135,6 @@ export const charactersApi = {
       data: payload,
       skipErrorToast: true,
     }),
-  /**
-   * AI 生成三视图形象：真计费的同步生成，回二进制图片（只由按钮显式触发）。
-   * 带 file 时走图生图（参考图内联 data URL，与首帧渲染同一条通道），不带则纯文生图；
-   * prompt 在有参考图时可空。产物不落库——调用方把它转成 File 后随建档/换图一起提交，
-   * 取消不留垃圾。失败时后端回的是 JSON 信封且响应类型仍是 blob，
-   * 由调用方用 blobErrorMessage 拆 message。
-   */
-  portraitPreview: async (prompt: string, file?: File | null): Promise<Blob> => {
-    const fd = new FormData()
-    if (file) fd.append('file', file)
-    fd.append('prompt', prompt)
-    const response = await request<{ data: Blob }>({
-      url: '/office/characters/portrait-preview',
-      method: 'POST',
-      data: fd,
-      headers: { 'Content-Type': 'multipart/form-data' },
-      responseType: 'blob',
-      skipErrorToast: true,
-      // 图片生成比 TTS 慢，给到与 multipart 上传同档的 120s。
-      timeout: 120000,
-    })
-    return response.data
-  },
   /** 换形象图：旧图在服务端 best-effort 删除。 */
   replacePortrait: (id: number, file: File) => {
     const fd = new FormData()

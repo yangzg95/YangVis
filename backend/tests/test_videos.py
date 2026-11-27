@@ -276,7 +276,13 @@ def _material(db, name: str = "主角形象.png", raw: bytes = PNG, owner_id: in
     return MaterialService(db, owner_id).add(store_material(owner_id, raw), name)
 
 
-def _character(db, name: str = "林小夏", owner_id: int = OWNER, asset_id: str = ""):
+def _character(
+    db,
+    name: str = "林小夏",
+    owner_id: int = OWNER,
+    asset_id: str = "",
+    voice_id: str = "",
+):
     """人物库里的一个真实角色：走形象图落盘与建档，而不是手搓数据库行。"""
     stored = store_character_image(owner_id, PNG)
     return CharacterService(db, owner_id).create(
@@ -286,6 +292,7 @@ def _character(db, name: str = "林小夏", owner_id: int = OWNER, asset_id: str
         features="齐肩短发、圆框眼镜",
         stored=stored,
         asset_id=asset_id,
+        voice_id=voice_id,
     )
 
 
@@ -482,8 +489,12 @@ def test_shots_from_model_grows_the_slot_for_long_dialogue():
     assert shots[0]["duration_s"] == 5
 
 
-def test_shots_from_model_only_grows_a_slot_and_never_past_the_window():
-    """只抬不压，也抬不过生成端的区间上限：留白是节奏，不该由代码替用户剪画面。"""
+def test_shots_from_model_fits_slots_two_way_and_never_past_the_window():
+    """台词撑不起长槽位就压短，念不完就抬长，两头都不出生成端的 4-15 区间。
+
+    8 字台词自然口播约 1.8 秒、加呼吸余量目标 3 秒，8 秒槽位压到下限 4 秒；
+    200 字念不完，抬到 15 秒顶格；无台词空镜不参与换算，原样保留。
+    """
     shots = shots_from_model(
         [
             {"image_prompt": "a", "duration_s": 8, "dialogue": "这句话说得很短"},
@@ -492,7 +503,33 @@ def test_shots_from_model_only_grows_a_slot_and_never_past_the_window():
         ]
     )
 
-    assert [shot["duration_s"] for shot in shots] == [8, SHOT_MAX_S, 6]
+    assert [shot["duration_s"] for shot in shots] == [4, SHOT_MAX_S, 6]
+
+
+def test_shots_from_model_compresses_sparse_dialogue_to_speech_fit_slot():
+    """台词稀疏的长镜压到自然口播 + 呼吸余量，压掉成片里的静帧尾巴。"""
+    # 18 字：自然 4.0 秒，目标 ceil(4.0*1.12)=5 秒，10 秒槽位压到 5。
+    shot = shots_from_model(
+        [{"image_prompt": "p", "duration_s": 10, "dialogue": "今天我们来聊聊季度复盘到底应该怎么做"}]
+    )[0]
+    assert shot["duration_s"] == 5
+
+
+def test_shots_from_model_still_grows_slot_when_dialogue_overflows():
+    """压短不放松念不完的下限：25 字在 4 秒槽里要超速，仍抬到 5 秒。"""
+    shots = shots_from_model(
+        [{"image_prompt": "p", "duration_s": 4, "dialogue": "一" * 25}]
+    )
+    assert shots[0]["duration_s"] == 5
+
+
+def test_shots_from_model_ignores_speaker_label_when_counting_speech():
+    """「林小夏：」是说话人前缀不是发音内容，不能把槽位撑大。"""
+    shots = shots_from_model(
+        [{"image_prompt": "p", "duration_s": 8, "dialogue": "林小夏：今天天气真不错啊"}]
+    )
+    # 去掉前缀与冒号剩 9 个发音字，目标槽位 3 秒，夹到 4 秒下限。
+    assert shots[0]["duration_s"] == 4
 
 
 def test_shots_from_model_does_not_count_punctuation_as_speech():
@@ -1494,12 +1531,35 @@ def test_script_inputs_carry_character_profiles(db):
     assert "人设：28 岁互联网运营，语速快" in note
     assert "衣着：米白色西装外套、牛仔裤" in note
     assert "外形特色：齐肩短发、圆框眼镜" in note
+    # 角色组存在就带对白写法约定：前缀、旁白、说话镜头三条都在。
+    assert "角色名：" in note and "旁白" in note and "正在说话" in note
 
     inputs = _script_inputs(service.get_project(project.id), "", note)
     assert inputs["characters_note"] == note
     # 没选角色的项目：键还在（流程声明要求闭合），值是空串，模板整段不渲染。
     plain = _project(db)
     assert _service(db)._characters_note(plain) == ""
+
+
+def test_characters_note_mentions_voiced_cast_and_voice_map_resolves(db):
+    voiced = _character(db, "林小夏", voice_id="zh_female_x")
+    mute = _character(db, "老周")
+    project = _project(db, character_ids=[str(voiced.id), str(mute.id)])
+    service = _service(db)
+
+    note = service._characters_note(service.get_project(project.id))
+    assert "1 个角色配置了专属音色" in note
+
+    voice_map = service._cast_voice_map(service.get_project(project.id))
+    # 没配音色的角色也占键（值为空串）：快照靠键存在判断是不是本项目角色。
+    assert voice_map == {"林小夏": "zh_female_x", "老周": ""}
+
+
+def test_characters_note_without_voices_skips_voiced_line(db):
+    character = _character(db, "林小夏")
+    project = _project(db, character_ids=[str(character.id)])
+    note = _service(db)._characters_note(_service(db).get_project(project.id))
+    assert "专属音色" not in note
 
 
 def test_render_frames_injects_character_portraits_before_materials(db):

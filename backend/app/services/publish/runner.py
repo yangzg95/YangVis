@@ -40,6 +40,8 @@ from app.services.publish.composer import (
     VoiceoverLine,
     VoiceoverPlan,
     compose,
+    concat_turns,
+    ffmpeg_exe,
 )
 from app.timeutil import db_now
 
@@ -103,59 +105,97 @@ async def _synthesize_voiceover(
             "没有可用的音色 ID：项目渲染参数与服务端 TTS_DEFAULT_VOICE 都为空"
         )
 
-    total = sum(1 for item in raw_lines if (item.get("text") or "").strip())
+    def _turns_of(item: dict) -> list[dict]:
+        """把一行快照归一成轮次列表；升级前的旧快照只有 text，包成单轮旁白。"""
+        raw_turns = item.get("turns")
+        if raw_turns:
+            return [
+                {
+                    "speaker": str(turn.get("speaker") or "") or None,
+                    "text": str(turn.get("text") or "").strip(),
+                    "voice": str(turn.get("voice") or "").strip(),
+                }
+                for turn in raw_turns
+                if str(turn.get("text") or "").strip()
+            ]
+        legacy = str(item.get("text") or "").strip()
+        return [{"speaker": None, "text": legacy, "voice": ""}] if legacy else []
+
+    # 进度分母按轮次（TTS 调用次数）计：一镜多轮对话时是多次真合成，不是一次。
+    total = sum(len(_turns_of(item)) for item in raw_lines)
+    if not total:
+        raise PublishComposeError("配音开关已打开，但所有镜头的台词都是空的")
     done = 0
     if progress is not None:
         await progress(ComposeProgress("tts", 5, "正在准备配音", 0, total))
     plan_lines: list[VoiceoverLine] = []
     for index, item in enumerate(raw_lines):
-        text = (item.get("text") or "").strip()
-        if not text:
+        turns = _turns_of(item)
+        if not turns:
             # 无台词镜头不入计划，时间轴上它本就是一段静音。
             continue
-        if progress is not None:
-            await progress(
-                ComposeProgress(
-                    "tts",
-                    5 + round(25 * done / total),
-                    f"正在合成第 {done + 1}/{total} 句配音",
-                    done,
-                    total,
+        turn_paths: list[Path] = []
+        for turn_index, turn in enumerate(turns):
+            if progress is not None:
+                await progress(
+                    ComposeProgress(
+                        "tts",
+                        5 + round(25 * done / total),
+                        f"正在合成第 {done + 1}/{total} 句配音",
+                        done,
+                        total,
+                    )
                 )
+            # 角色轮次用角色专属音色（快照里可能是空串），旁白与未配音色的角色退项目默认。
+            turn_voice = turn["voice"] or voice
+            audio = await tts.synthesize(config, text=turn["text"], voice=turn_voice)
+            audio_path = work_dir / f"line_{index:02d}_{turn_index:02d}.mp3"
+            audio_path.write_bytes(audio)
+            turn_paths.append(audio_path)
+            done += 1
+            if progress is not None:
+                await progress(
+                    ComposeProgress(
+                        "tts",
+                        5 + round(25 * done / total),
+                        f"已完成 {done}/{total} 句配音",
+                        done,
+                        total,
+                    )
+                )
+        if len(turn_paths) == 1:
+            # 单轮镜头不做二次重编码，mp3 直接进时间轴滤镜。
+            slot_audio = turn_paths[0]
+        else:
+            # 一镜多轮：各角色的 mp3 中间插短静音拼成一条槽位音频，合成器仍只认
+            # 「一个镜头一个音频文件」，槽位与时间轴算法完全不动。
+            slot_audio = work_dir / f"slot_{index:02d}.mp3"
+            await concat_turns(
+                ffmpeg_exe(), turn_paths, slot_audio, gap_s=settings.TTS_TURN_GAP_S
             )
-        audio = await tts.synthesize(config, text=text, voice=voice)
-        audio_path = work_dir / f"line_{index:02d}.mp3"
-        audio_path.write_bytes(audio)
         plan_lines.append(
             VoiceoverLine(
-                path=audio_path,
+                path=slot_audio,
                 sort_order=int(item.get("sort_order", index + 1)),
                 start_s=float(item.get("start_s", 0)),
                 slot_s=float(item.get("duration_s", 0)),
             )
         )
-        done += 1
-        if progress is not None:
-            await progress(
-                ComposeProgress(
-                    "tts",
-                    5 + round(25 * done / total),
-                    f"已完成 {done}/{total} 句配音",
-                    done,
-                    total,
-                )
-            )
 
-    if not plan_lines:
-        raise PublishComposeError("配音开关已打开，但所有镜头的台词都是空的")
+    try:
+        speed = float(snapshot.get("speed") or 1.0)
+    except (TypeError, ValueError):
+        speed = 1.0
+    speed = min(1.3, max(0.9, speed))
     logger.info(
-        "voiceover synthesized: job=%s lines=%s voice=%s model=%s",
+        "voiceover synthesized: job=%s lines=%s turns=%s speed=%.2f model=%s",
         job.id,
         len(plan_lines),
-        voice,
+        total,
+        speed,
         config.model_name,
     )
-    return VoiceoverPlan(lines=plan_lines)
+    return VoiceoverPlan(lines=plan_lines, speed=speed)
 
 
 async def run_publish_job(db: Session, job_id: int) -> None:

@@ -43,6 +43,7 @@ _LIKE_ESCAPE = str.maketrans({"/": "//", "%": "/%", "_": "/_"})
 _NAME_MAX = 64
 _TEXT_MAX = 512
 _ASSET_ID_MAX = 128
+_VOICE_ID_MAX = 128
 
 # 方舟素材 id 的形状（``asset-20260720211757-qnrdr``）；界面与用户手填都容易顺手粘成
 # ``asset://asset-...`` 或整条 URL，前者去前缀收下，后者必须当场拒——一个拼不进
@@ -217,6 +218,7 @@ class CharacterService:
         features: str,
         stored: StoredCharacterImage,
         asset_id: str = "",
+        voice_id: str = "",
     ) -> VideoCharacter:
         """登记一个带形象图的角色；超条数闸门拒绝，文件由调用方负责删。"""
         clean_name = str(name or "").strip()
@@ -244,6 +246,7 @@ class CharacterService:
             outfit=_clean_text(outfit),
             features=_clean_text(features),
             asset_id=asset,
+            voice_id=_clean_text(voice_id, _VOICE_ID_MAX),
             mime=stored.mime,
             size=stored.size,
             rel_path=stored.rel_path,
@@ -280,6 +283,9 @@ class CharacterService:
             row.features = _clean_text(fields["features"])
         if fields.get("asset_id") is not None:
             row.asset_id = _clean_asset_id(fields["asset_id"])
+        if fields.get("voice_id") is not None:
+            # 空串 = 显式解绑专属音色，配音退回项目统一音色。
+            row.voice_id = _clean_text(fields["voice_id"], _VOICE_ID_MAX)
         self._db.commit()
         self._db.refresh(row)
         logger.info("character updated: id=%s owner=%s name=%r", row.id, self._owner_id, row.name)

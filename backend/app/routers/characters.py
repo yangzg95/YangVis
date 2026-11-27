@@ -21,7 +21,6 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
-    Response,
     UploadFile,
     status,
 )
@@ -41,14 +40,11 @@ from app.models.schemas import (
     CharacterUpdateIn,
     CharacterUsageOut,
     CurrentUser,
-    ModelPurpose,
 )
-from app.services.characters.prompts import build_turnaround_prompt
 from app.services.characters.service import CharacterService
 from app.services.characters.store import ensure_thumbnail, store_character_image
-from app.services.media import ark, store
-from app.services.media.store import MediaFileError, sniff_media
-from app.services.model_config import default_model_config
+from app.services.media import store
+from app.services.media.store import MediaFileError
 from app.services.uploads import (
     content_length_exceeds,
     oversize_message,
@@ -84,6 +80,7 @@ def _out(row, project_count: int = 0) -> CharacterOut:
         outfit=row.outfit or "",
         features=row.features or "",
         asset_id=row.asset_id or "",
+        voice_id=row.voice_id or "",
         mime=row.mime or "",
         size=row.size or 0,
         # URL 由 rel_path 现拼：文件被手工挪走时给空串，界面按「形象图已丢失」处理。
@@ -166,6 +163,7 @@ async def create_character(
     outfit: str = Form(default=""),
     features: str = Form(default=""),
     asset_id: str = Form(default=""),
+    voice_id: str = Form(default=""),
     service: CharacterService = Depends(get_service),
 ) -> APIResponse[CharacterOut]:
     """建档：multipart 一次收形象图与文字档案，魔数判型在写盘之前。"""
@@ -187,113 +185,13 @@ async def create_character(
     try:
         row = service.create(
             name=name, persona=persona, outfit=outfit, features=features, stored=stored,
-            asset_id=asset_id,
+            asset_id=asset_id, voice_id=voice_id,
         )
     except ValueError as exc:
         # 落库没成功的话，刚写下的文件就是孤儿，顺手清掉。
         store.delete_blob(stored.rel_path)
         return APIResponse(code=-1, message=str(exc))
     return APIResponse(data=_out(row), message="已建立人物档案")
-
-
-@router.post("/portrait-preview")
-async def preview_portrait(
-    request: Request,
-    prompt: str = Form(default=""),
-    file: UploadFile | None = File(default=None),
-    user: CurrentUser = Depends(require_user),
-    db: Session = Depends(get_db),
-) -> Response:
-    """AI 生成三视图形象：可带参考图的同步图生图，二进制直接回，不落盘不写库。
-
-    与短视频的 TTS 单句试听同口径——真计费、只由界面按钮显式触发、no-store：
-    用户可能连点几次挑一张，只有点保存时那张才随建档/换图 multipart 落盘，
-    取消或换图不留任何孤儿文件。参考图与描述至少给一个：有参考图时走图生图，
-    data URL 内联进请求体（与首帧渲染的参考图同一条通道），描述降为可空的补充
-    要求；没参考图时退化为纯文生图，描述必填。准入门与渲染作业一致：默认图片
-    模型必须存在且已通过连通性测试，否则凭证错误要等上游报错才暴露，白烧抵扣。
-    """
-    config = default_model_config(db, user.user_id, ModelPurpose.IMAGE)
-    if config is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="还没有配置用途为「图片」的默认模型：先在「模型与集成」里添加并测通",
-        )
-    if not config.last_test_ok:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="图片模型还没通过连通性测试：先在「模型与集成」里测通再生成",
-        )
-
-    description = (prompt or "").strip()
-    reference_urls: list[str] = []
-    if file is not None and file.filename:
-        # 参考图与形象图同一道闸门：先挡请求体，再按文件头认型，视频与非媒体直接拒。
-        limit = settings.MATERIAL_MAX_IMAGE_BYTES
-        if content_length_exceeds(request.headers.get("content-length"), limit):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=oversize_message(limit)
-            )
-        raw_upload = await read_upload_limited(file, limit)
-        if raw_upload is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=oversize_message(limit)
-            )
-        try:
-            ref_mime, _ext = sniff_media(raw_upload)
-        except MediaFileError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail=f"参考图无法识别：{exc}"
-            ) from exc
-        if not ref_mime.startswith("image/"):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="参考图只支持 PNG / JPEG / GIF / WebP / BMP 图片",
-            )
-        reference_urls.append(ark.image_data_url(raw_upload, ref_mime))
-
-    if not reference_urls and not description:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="请上传参考图或填写角色描述，至少给一个生成依据",
-        )
-
-    full_prompt = build_turnaround_prompt(
-        description, has_reference=bool(reference_urls)
-    )
-    try:
-        result = await ark.generate_image(
-            config, prompt=full_prompt, size="2K", images=reference_urls
-        )
-        raw = await ark.download(result.url, max_bytes=settings.MEDIA_IMAGE_MAX_BYTES)
-    except ark.ArkError as exc:
-        # 上游错误已经是中文人话（含内容审核、限流、404 型号错误等），原样交给界面。
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=exc.friendly()
-        ) from exc
-
-    # 防御一道：上游理论上只回图片，但落进编辑器之前仍按文件头认一次，
-    # 别让一份非图片字节伪装成形象图进 multipart。
-    try:
-        mime, _ext = sniff_media(raw)
-    except MediaFileError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"上游返回的不是图片内容：{exc}",
-        ) from exc
-    if not mime.startswith("image/"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="上游返回的不是图片内容，换个描述再试一次",
-        )
-    logger.info(
-        "character portrait preview generated: owner=%s model=%s reference=%s bytes=%d",
-        user.user_id,
-        config.model_name,
-        bool(reference_urls),
-        len(raw),
-    )
-    return Response(content=raw, media_type=mime, headers={"Cache-Control": "no-store"})
 
 
 @router.put("/{character_id}", response_model=APIResponse[CharacterOut])
@@ -311,6 +209,7 @@ def update_character(
             outfit=body.outfit,
             features=body.features,
             asset_id=body.asset_id,
+            voice_id=body.voice_id,
         )
     except LookupError as exc:
         raise _not_found(exc) from exc

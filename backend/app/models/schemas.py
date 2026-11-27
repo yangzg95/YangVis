@@ -3081,6 +3081,10 @@ class VideoParams(BaseModel):
     tts_enabled: bool = False
     # 音色 ID（各家模型的音色字表不同，代码不做枚举）；空串 = 用系统默认音色。
     tts_voice: str = Field(default="", max_length=128)
+    # 全片配音的基准语速倍率：合成后在 ffmpeg 侧统一 atempo，两种 TTS 协议同一口径。
+    # 1.0 = 原速；区间压在 0.9-1.3，再快的机器味比省下来的秒数更显眼。台词超槽位时
+    # 的兜底加速仍按 TTS_MAX_ATEMPO 单独判定，两者取大。
+    tts_speed: float = Field(default=1.0, ge=0.9, le=1.3)
     # 同场景链式衔接：相邻两镜的场景标识（scene_key）相同且这一镜走首帧模式时，
     # 把上一镜片段的尾帧当这一镜的首帧输入，镜间画面物理连续。代价是片段由并发变
     # 串行（同项目一次只跑一条），且要先有前镜的成功片段才能渲后一镜。
@@ -3279,6 +3283,8 @@ class CharacterOut(BaseModel):
     outfit: str = ""
     features: str = ""
     asset_id: str = ""
+    # 角色专属音色 ID（TTS 的 voice/speaker）；空串 = 用项目统一音色。
+    voice_id: str = ""
     mime: str = ""
     size: int = 0
     url: str = ""
@@ -3308,6 +3314,7 @@ class CharacterTrashItemOut(BaseModel):
     outfit: str = ""
     features: str = ""
     asset_id: str = ""
+    voice_id: str = ""
     mime: str = ""
     size: int = 0
     url: str = ""
@@ -3334,6 +3341,8 @@ class CharacterUpdateIn(BaseModel):
     features: Optional[str] = Field(default=None, max_length=512)
     # 方舟虚拟人像素材 id：给空串是显式解绑，不给则保持原样。
     asset_id: Optional[str] = Field(default=None, max_length=128)
+    # 角色专属音色 ID：给空串是显式解绑（退回项目统一音色），不给则保持原样。
+    voice_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class CharacterIdsIn(BaseModel):

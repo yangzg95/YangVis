@@ -91,6 +91,7 @@ from app.services.publish import (
     PUBLISH_ACTIVE_STATES,
     PUBLISH_QUEUED,
 )
+from app.services.videos.dialogue import parse_dialogue_turns
 from app.services.videos.normalize import (
     checkup_from_model,
     clamp_shot_duration,
@@ -333,7 +334,8 @@ class VideoService:
         """把项目角色组渲染成给策划师/分镜师的角色段落；一个可用角色都没有就空串。
 
         档案字段空着的整行不渲染；形象图不进这段（图走渲染时的参考图注入），这里
-        只负责让模型知道「是谁、穿什么、长什么样」。
+        只负责让模型知道「是谁、穿什么、长什么样」。角色组存在时追加对白写法约定：
+        片子按角色对话推进，台词带「角色名：」前缀，配音侧据此给每个角色换专属音色。
         """
         ids = [str(item) for item in (project.character_ids or [])]
         if not ids:
@@ -344,6 +346,7 @@ class VideoService:
             "角色名与衣着/外形特色，保证跨镜头是同一个人）："
         ]
         index = 0
+        voiced = 0
         for ref in ids:
             row = cast.get(ref)
             if row is None:
@@ -356,9 +359,45 @@ class VideoService:
                 lines.append(f"   衣着：{row.outfit}")
             if row.features:
                 lines.append(f"   外形特色：{row.features}")
+            if row.voice_id:
+                voiced += 1
         if index == 0:
             return ""
+        names = "、".join(cast[ref].name for ref in ids if ref in cast)
+        lines.extend(
+            [
+                "对白规则（这条片子用角色对话推进，不要写一个声音念到底的统一旁白）：",
+                f"1. 角色开口的台词，dialogue 每行以「角色名：」开头，角色名必须与上面"
+                f"的名字逐字一致（{names}）；同一镜里多人对话就每行一轮，不要塞进同一行。",
+                "2. 不带前缀的 dialogue 行按旁白处理，只在转场、空镜或必要的串场时少量使用，"
+                "没有真人说话的镜头 dialogue 照旧留空字符串。",
+                "3. 角色说话的镜头，video_prompt 要写出该角色正在说话（开口、表情与手势），"
+                "不要写嘴唇闭合；dialogue 留空的镜头仍按老规则写明人物不说话、双唇闭合。",
+            ]
+        )
+        if voiced:
+            lines.append(
+                f"4. 已有 {voiced} 个角色配置了专属音色，对话感可以更足：多用短句交锋，"
+                "避免大段单人独白；同一个角色的说话方式要贴住他的人设。"
+            )
         return "\n".join(lines) + "\n\n"
+
+    def _cast_voice_map(self, project: VideoProject) -> Dict[str, str]:
+        """项目角色组的 ``{角色名: 音色 ID}``；没配音色的角色值为空串，仍占映射键。
+
+        快照靠键是否存在判断「这是不是本项目角色」，音色空串留给 runner 退项目默认；
+        重名角色按角色组顺序先到先得（界面建档时已对重名二次确认）。
+        """
+        ids = [str(item) for item in (project.character_ids or [])]
+        if not ids:
+            return {}
+        cast = self._characters().characters_for(ids)
+        voices: Dict[str, str] = {}
+        for ref in ids:
+            row = cast.get(ref)
+            if row is not None and row.name not in voices:
+                voices[row.name] = (row.voice_id or "").strip()
+        return voices
 
     def _character_portraits(self, project: VideoProject) -> List[str]:
         """项目角色组里仍存在的形象图 rel_path，按角色组顺序；缺失 id 自然跳过。
@@ -1417,26 +1456,52 @@ class VideoService:
                 "没有可用的音色 ID：在渲染参数里填一个，或在服务端配置 TTS_DEFAULT_VOICE"
             )
 
-        lines = [
-            {
-                "sort_order": row.sort_order,
-                "start_s": (
-                    start_offsets[row.id]
-                    if start_offsets is not None and row.id in start_offsets
-                    else row.start_s
-                ),
-                "duration_s": row.duration_s,
-                "text": (row.dialogue or "").strip(),
-            }
-            for row in rows
-            if (row.dialogue or "").strip()
-        ]
+        # 角色名 → 专属音色：台词按「角色名：…」拆轮次，命中角色的轮次用他自己的
+        # 音色（空串留到 runner 退项目默认），认不出前缀的整行按旁白走默认音色。
+        voice_map = self._cast_voice_map(project)
+        lines: List[Dict[str, Any]] = []
+        for row in rows:
+            raw_dialogue = (row.dialogue or "").strip()
+            if not raw_dialogue:
+                continue
+            turns = [
+                {
+                    "speaker": turn.speaker,
+                    "text": turn.text,
+                    "voice": (
+                        voice_map.get(turn.speaker, "") if turn.speaker is not None else ""
+                    ),
+                }
+                for turn in parse_dialogue_turns(raw_dialogue, voice_map)
+            ]
+            if not turns:
+                continue
+            lines.append(
+                {
+                    "sort_order": row.sort_order,
+                    "start_s": (
+                        start_offsets[row.id]
+                        if start_offsets is not None and row.id in start_offsets
+                        else row.start_s
+                    ),
+                    "duration_s": row.duration_s,
+                    "turns": turns,
+                }
+            )
         if not lines:
             raise ValueError("已开启 TTS 配音，但参与合成的镜头台词都是空的：先在分镜里写台词")
+
+        try:
+            speed = float(params.get("tts_speed") or 1.0)
+        except (TypeError, ValueError):
+            speed = 1.0
+        # 与 VideoParams 的 ge/le 同口径，脏数据夹回区间而不是让作业带怪倍率进 ffmpeg。
+        speed = min(1.3, max(0.9, speed))
 
         return {
             "enabled": True,
             "voice": voice,
+            "speed": speed,
             "model_config_id": config.id,
             "model_name": config.model_name,
             "lines": lines,

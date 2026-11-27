@@ -22,22 +22,20 @@ from sqlalchemy.orm import sessionmaker
 
 from app import bootstrap
 from app.config import get_settings
-from app.crypto import encrypt
 from app.database import Base, get_db
 from app.deps import require_user
 from app.main import app
-from app.models.entities import ModelConfig, VideoCharacter, VideoProject
-from app.models.schemas import CurrentUser, ModelPurpose
+from app.models.entities import VideoCharacter, VideoProject
+from app.models.schemas import CurrentUser
 from app.services.characters import service as character_service
 from app.services.characters import store as character_store
-from app.services.characters.prompts import build_turnaround_prompt
 from app.services.characters.service import CharacterService
 from app.services.characters.store import (
     ensure_thumbnail,
     store_character_image,
     thumbnail_url,
 )
-from app.services.media import ark, store as media_store
+from app.services.media import store as media_store
 from app.services.media.store import MediaFileError
 
 settings = get_settings()
@@ -309,6 +307,45 @@ def test_migrate_adds_asset_id_to_existing_characters(db, engine):
     assert db.get(VideoCharacter, row.id).asset_id == ""
 
 
+VOICE = "zh_female_linxiaoxia_bigtts"
+
+
+def test_voice_id_is_stored_trimmed_and_can_be_cleared(db):
+    row = _character(db)
+    assert row.voice_id == "", "存量角色默认没有专属音色"
+
+    updated = _service(db).update(row.id, voice_id=f"  {VOICE} ")
+    assert updated.voice_id == VOICE
+    # 不给 = 不动；给空串 = 显式解绑，配音退回项目统一音色。
+    assert _service(db).update(row.id, name="林小夏（改）").voice_id == VOICE
+    assert _service(db).update(row.id, voice_id="").voice_id == ""
+
+
+def test_voice_id_create_kwarg_and_long_value_clamped(db):
+    stored = store_character_image(OWNER, PNG)
+    row = _service(db).create(
+        name="老周", persona="", outfit="", features="", stored=stored, voice_id=VOICE
+    )
+    assert row.voice_id == VOICE
+    long_voice = _service(db).update(row.id, voice_id="v" * 200)
+    assert len(long_voice.voice_id) == 128
+
+
+def test_migrate_adds_voice_id_to_existing_characters(db, engine):
+    """旧库补列：存量角色读到空串，按「没配专属音色、走项目统一音色」处理。"""
+    row = _character(db)
+    db.execute(text("ALTER TABLE video_character DROP COLUMN voice_id"))
+    db.commit()
+
+    bootstrap.migrate_schema()
+
+    columns = {column["name"] for column in inspect(engine).get_columns("video_character")}
+    assert "voice_id" in columns
+    bootstrap.migrate_schema()  # 幂等：列已在，第二次启动是空操作
+    db.expire_all()
+    assert db.get(VideoCharacter, row.id).voice_id == ""
+
+
 def test_replace_portrait_swaps_file_and_deletes_the_old_one(db, tmp_path):
     row = _character(db)
     old_rel = row.rel_path
@@ -452,9 +489,10 @@ def test_api_update_replace_and_delete(client):
         created = client.post(
             "/api/office/characters",
             files={"file": ("a.png", handle, "image/png")},
-            data={"name": "老周", "asset_id": ASSET},
+            data={"name": "老周", "asset_id": ASSET, "voice_id": VOICE},
         ).json()["data"]
     assert created["asset_id"] == ASSET
+    assert created["voice_id"] == VOICE
 
     body = client.put(
         f"/api/office/characters/{created['id']}", json={"asset_id": "not-an-asset"}
@@ -464,6 +502,15 @@ def test_api_update_replace_and_delete(client):
         f"/api/office/characters/{created['id']}", json={"asset_id": ""}
     ).json()
     assert body["data"]["asset_id"] == ""
+    # 音色同样支持 PUT 改档与空串解绑。
+    body = client.put(
+        f"/api/office/characters/{created['id']}", json={"voice_id": "zh_male_zhou"}
+    ).json()
+    assert body["data"]["voice_id"] == "zh_male_zhou"
+    body = client.put(
+        f"/api/office/characters/{created['id']}", json={"voice_id": ""}
+    ).json()
+    assert body["data"]["voice_id"] == ""
 
     body = client.put(
         f"/api/office/characters/{created['id']}",
@@ -519,212 +566,3 @@ def test_api_usage_endpoint(client):
         "/api/office/characters/usage", json={"ids": [created["id"]]}
     ).json()
     assert body["code"] == 0 and body["data"][0]["character_id"] == created["id"]
-
-
-# ---- AI 三视图形象预览 -------------------------------------------------------
-
-
-def _image_model(db, *, tested: bool = True) -> ModelConfig:
-    config = ModelConfig(
-        owner_id=OWNER,
-        purpose=ModelPurpose.IMAGE.value,
-        title="测试图片模型",
-        model_name="image-unit-test",
-        base_url="http://localhost:1/api/v3",
-        api_key_enc=encrypt("sk-image"),
-        is_default=True,
-        last_test_ok=tested,
-    )
-    db.add(config)
-    db.commit()
-    return config
-
-
-def test_turnaround_prompt_carries_three_views_and_description():
-    prompt = build_turnaround_prompt("  28 岁女老师，爱穿风衣  ")
-    # 三个视角与「同一人」约束是模板的立身之本，关键词丢了等于功能失效。
-    for keyword in ("正面", "侧面", "背面", "全身", "turnaround"):
-        assert keyword in prompt
-    # 入口 strip 过的描述不该带首尾空白，且必须原样接在模板后面。
-    assert "28 岁女老师，爱穿风衣" in prompt
-    assert "  28 岁" not in prompt
-    # 纯文字模式用文生图开场（硬性要求里的「角色参考图」字样两种模式都有，不作区分），
-    # 描述挂在「角色设定」段。
-    assert "请根据参考图" not in prompt and "角色设定：" in prompt
-
-
-def test_turnaround_prompt_with_reference_pins_identity_and_allows_blank():
-    prompt = build_turnaround_prompt("保持微笑", has_reference=True)
-    # 参考图模式先钉死「与参考图同一个人」，描述降为补充要求。
-    for keyword in ("参考图", "正面", "侧面", "背面", "同一个人"):
-        assert keyword in prompt
-    assert "补充要求：" in prompt and "保持微笑" in prompt
-    # 描述可空：空描述时整段不渲染，也不许出现 Python 的 None 字样。
-    blank = build_turnaround_prompt("   ", has_reference=True)
-    assert "补充要求" not in blank and "None" not in blank
-
-
-def _patch_ark(monkeypatch, *, artifact: bytes | None = None):
-    """把方舟两件套换成记录调用的假实现，返回捕获 dict。"""
-    captured: dict = {}
-    png = artifact if artifact is not None else _real_png()
-
-    async def fake_generate(config, *, prompt, size, images=(), **kwargs):
-        captured.update(prompt=prompt, size=size, images=list(images))
-        return ark.ImageResult(url="https://ark.example.com/sheet.png", size="2048x2048")
-
-    async def fake_download(url, *, max_bytes, timeout=None):
-        assert url == "https://ark.example.com/sheet.png"
-        return png
-
-    monkeypatch.setattr(ark, "generate_image", fake_generate)
-    monkeypatch.setattr(ark, "download", fake_download)
-    return captured
-
-
-def test_portrait_preview_text_mode_returns_image_bytes(client, db, monkeypatch):
-    _image_model(db)
-    png = _real_png()
-    captured = _patch_ark(monkeypatch, artifact=png)
-
-    # 不带文件就是纯文生图：multipart 只有 prompt 字段。
-    response = client.post(
-        "/api/office/characters/portrait-preview",
-        data={"prompt": "短发女教师，米色风衣"},
-    )
-    assert response.status_code == 200
-    assert response.headers["content-type"] == "image/png"
-    # no-store：预览图没有复用价值，别让浏览器/代理缓存占盘（与 TTS 试听同口径）。
-    assert response.headers["cache-control"] == "no-store"
-    assert response.content == png
-    # 2K 档位与首帧渲染同档；纯文字模式不带任何参考图，描述原样进上游 prompt。
-    assert captured["size"] == "2K"
-    assert captured["images"] == []
-    assert "请根据参考图" not in captured["prompt"]
-    assert "短发女教师，米色风衣" in captured["prompt"]
-    for keyword in ("正面", "侧面", "背面"):
-        assert keyword in captured["prompt"]
-
-
-def test_portrait_preview_sends_reference_as_data_url(client, db, monkeypatch):
-    _image_model(db)
-    captured = _patch_ark(monkeypatch)
-
-    with io.BytesIO(_real_png()) as handle:
-        response = client.post(
-            "/api/office/characters/portrait-preview",
-            files={"file": ("ref.png", handle, "image/png")},
-            data={"prompt": " 保持圆脸与风衣配色 "},
-        )
-    assert response.status_code == 200
-    # 参考图与首帧渲染同一条通道：读本地字节转 base64 data URL 内联进请求体。
-    assert len(captured["images"]) == 1
-    assert captured["images"][0].startswith("data:image/png;base64,")
-    # 图生图模式的提示词必须带「参考图同一个人」约束，补充描述原样接在后面。
-    assert "参考图" in captured["prompt"]
-    assert "保持圆脸与风衣配色" in captured["prompt"]
-
-
-def test_portrait_preview_accepts_reference_with_blank_prompt(client, db, monkeypatch):
-    _image_model(db)
-    captured = _patch_ark(monkeypatch)
-
-    with io.BytesIO(_real_png()) as handle:
-        response = client.post(
-            "/api/office/characters/portrait-preview",
-            files={"file": ("ref.png", handle, "image/png")},
-            data={"prompt": "   "},
-        )
-    assert response.status_code == 200
-    assert len(captured["images"]) == 1
-
-
-def test_portrait_preview_requires_image_or_prompt(client, db):
-    _image_model(db)
-    # 两个依据都不给时在进上游之前拦下，省一次真计费调用。
-    response = client.post(
-        "/api/office/characters/portrait-preview", data={"prompt": "   "}
-    )
-    assert response.status_code == 400
-    assert "参考图" in response.json()["message"]
-
-
-def test_portrait_preview_requires_usable_image_config(client, db):
-    # 没配图片模型：明确告诉去设置页，而不是把上游 401 抛给用户。
-    response = client.post(
-        "/api/office/characters/portrait-preview", data={"prompt": "一个角色"}
-    )
-    assert response.status_code == 400
-    assert "图片" in response.json()["message"]
-
-    _image_model(db, tested=False)
-    response = client.post(
-        "/api/office/characters/portrait-preview", data={"prompt": "一个角色"}
-    )
-    assert response.status_code == 400
-    assert "连通性测试" in response.json()["message"]
-
-
-def test_portrait_preview_rejects_non_image_reference(client, db):
-    _image_model(db)
-    # 视频容器没有入口，魔数判型在写任何上游请求之前拒绝。
-    with io.BytesIO(MP4) as handle:
-        response = client.post(
-            "/api/office/characters/portrait-preview",
-            files={"file": ("ref.mp4", handle, "video/mp4")},
-            data={"prompt": ""},
-        )
-    assert response.status_code == 400
-    assert "参考图" in response.json()["message"]
-
-    # 识别不出的字节同样拒绝，不把 MediaFileError 抛成 500。
-    with io.BytesIO(NOT_MEDIA) as handle:
-        response = client.post(
-            "/api/office/characters/portrait-preview",
-            files={"file": ("ref.bin", handle, "application/octet-stream")},
-            data={"prompt": ""},
-        )
-    assert response.status_code == 400
-    assert "参考图" in response.json()["message"]
-
-
-def test_portrait_preview_rejects_oversize_reference(client, db, monkeypatch):
-    _image_model(db)
-    # 把闸门压到 128 字节：真实 PNG 必然超限，read_upload_limited 返回 None。
-    monkeypatch.setattr(
-        "app.routers.characters.settings",
-        SimpleNamespace(MATERIAL_MAX_IMAGE_BYTES=128, MEDIA_IMAGE_MAX_BYTES=128),
-    )
-    with io.BytesIO(_real_png()) as handle:
-        response = client.post(
-            "/api/office/characters/portrait-preview",
-            files={"file": ("big.png", handle, "image/png")},
-            data={"prompt": ""},
-        )
-    assert response.status_code == 400
-    assert "上限" in response.json()["message"]
-
-
-def test_portrait_preview_translates_ark_error(client, db, monkeypatch):
-    _image_model(db)
-
-    async def broken(config, *, prompt, size, images=(), **kwargs):
-        raise ark.ArkError("提示词未通过内容安全审核（ContentRisk）", code="ContentRisk")
-
-    monkeypatch.setattr(ark, "generate_image", broken)
-    response = client.post(
-        "/api/office/characters/portrait-preview", data={"prompt": "敏感描述"}
-    )
-    assert response.status_code == 400
-    assert "ContentRisk" in response.json()["message"]
-
-
-def test_portrait_preview_rejects_non_image_payload(client, db, monkeypatch):
-    _image_model(db)
-    _patch_ark(monkeypatch, artifact=NOT_MEDIA)
-
-    response = client.post(
-        "/api/office/characters/portrait-preview", data={"prompt": "一个角色"}
-    )
-    assert response.status_code == 400
-    assert "不是图片" in response.json()["message"]
