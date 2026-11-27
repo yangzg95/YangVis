@@ -146,8 +146,10 @@ def _describe_openai_error(response: httpx.Response) -> TtsError:
     status_code = response.status_code
     lowered = f"{code} {message}".lower()
     if any(token in lowered for token in ("contentrisk", "sensitive", "audit", "risk_control")):
+        # 与 ark._describe_error 同一取舍：方舟原话里的命中原因必须透传，统一话术
+        # 只会把诊断信息吞掉。
         return TtsError(
-            f"配音文本未通过内容安全审核（{code or 'ContentRisk'}）：改掉敏感表达后重试",
+            f"配音文本未通过内容安全审核（{code or 'ContentRisk'}）：{message or '上游未给出原因'}",
             code=code,
             status_code=status_code,
         )

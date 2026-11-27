@@ -147,6 +147,12 @@ def test_empty_inputs_rejected_before_http(config, server):
         ),
         (429, {"error": {"message": "rate limit"}}, "限流"),
         (500, {"message": "internal"}, "上游服务异常"),
+        # 内容安全：方舟原话必须透传，不能只留统一话术。
+        (
+            400,
+            {"error": {"code": "ContentRisk", "message": "文本命中敏感词：违禁药品"}},
+            "文本命中敏感词：违禁药品",
+        ),
     ],
 )
 def test_error_status_translated(config, server, status_code, payload, expected):

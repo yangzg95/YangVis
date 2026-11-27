@@ -222,10 +222,12 @@ def _describe_error(response: httpx.Response, *, expects_model: bool = True) -> 
 
     status_code = response.status_code
     lowered = f"{code} {message}".lower()
-    # 内容安全：改提示词是唯一出路，重试只是白烧一次配额。
+    # 内容安全：命中原因（输入图片的隐私信息 / 提示词 / 品牌 / 真人姓名）只写在方舟
+    # 原话里，统一话术会把它吞掉、还可能把图片侧命中误导成「去改提示词」。code 与
+    # 原始 message 原样带回；这类错误重试只是白烧一次配额，retriable 维持 False。
     if any(token in lowered for token in ("contentrisk", "sensitive", "audit", "risk_control")):
         return ArkError(
-            f"提示词未通过内容安全审核（{code or 'ContentRisk'}）：换掉真人姓名、品牌或敏感描述后重试",
+            f"内容安全审核拒绝（{code or 'ContentRisk'}）：{message or '上游未给出原因'}",
             code=code,
             status_code=status_code,
         )

@@ -314,6 +314,23 @@ def test_error_translation_keeps_the_raw_text_when_the_body_is_not_json():
     assert error.retriable is True and "502 Bad Gateway" in str(error)
 
 
+def test_safety_error_keeps_the_upstream_reason_instead_of_a_generic_hint():
+    # 统一话术会吞掉方舟原话：图片隐私命中和提示词命中是两条修法，只给 code 不给
+    # 原因会把人误导到错的方向。原始 message 必须透传，且这类错误不重试。
+    body = {
+        "error": {
+            "code": "InputImageSensitiveContentDetected.PrivacyInformation",
+            "message": "输入图片包含隐私信息，请更换图片后重试",
+        }
+    }
+    error = ark._describe_error(_response(400, body=body))
+    text = str(error)
+    assert error.retriable is False
+    assert error.code == "InputImageSensitiveContentDetected.PrivacyInformation"
+    assert "输入图片包含隐私信息" in text
+    assert "换掉真人姓名" not in text
+
+
 def test_a_non_2xx_becomes_an_error(config, ark_server):
     ark_server.route("POST", IMAGES_PATH, httpx.Response(429, json={"error": {"message": "qps"}}))
     with pytest.raises(ark.ArkError, match="限流"):
