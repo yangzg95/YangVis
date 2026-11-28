@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any, Dict, List, Optional, Sequence
@@ -48,6 +49,7 @@ from app.models.schemas import (
     PublishJobOut,
     PublishJobProgress,
     VideoBrief,
+    VideoDramaCheckup,
     VideoParams,
     VideoProjectDetail,
     VideoProjectItem,
@@ -95,6 +97,9 @@ from app.services.videos.dialogue import parse_dialogue_turns
 from app.services.videos.normalize import (
     checkup_from_model,
     clamp_shot_duration,
+    drama_checkup,
+    drama_story_error,
+    normalize_brief,
     normalize_scene_key,
     shots_from_model,
     text_of,
@@ -255,6 +260,13 @@ def _script_inputs(
     brief = project.brief or {}
     target = brief.get("duration_s") if isinstance(brief.get("duration_s"), int) else None
     duration_note = f"\n成片目标时长：{target} 秒" if target else ""
+    if brief.get("mode") == "drama":
+        story = brief.get("story") or {}
+        brief_note = (
+            "剧情模式（必须围绕人物目标、冲突、转折与结果推进，不要写单人独白）：\n"
+            f"剧情种子：{json.dumps(story, ensure_ascii=False, sort_keys=True)}\n\n"
+            f"{brief_note}"
+        )
     return {
         "idea": project.idea or "",
         "platform_note": f"发布平台：{PLATFORM_LABELS.get(project.platform, project.platform)}"
@@ -272,6 +284,8 @@ def _script_inputs(
 # 创作卡里由人决定的字段。与上一轮策划产物不同，就说明这张卡是用户拍板的，
 # 重新生成时必须作为前提带进去；duration_s 除外——它另走一条独立参数。
 _BRIEF_FIELD_LABELS = {
+    "mode": "内容模式",
+    "story": "剧情设定",
     "hook_type": "钩子类型",
     "hook": "开头钩子",
     "audience": "受众",
@@ -285,6 +299,8 @@ def _brief_value(value: Any) -> Any:
     """比对用的归一：空串与缺省视为同一值，段落列表按去空格后的元组比。"""
     if isinstance(value, (list, tuple)):
         return tuple(str(item).strip() for item in value)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
     return str(value or "").strip()
 
 
@@ -533,6 +549,8 @@ class VideoService:
         style: Optional[Dict[str, Any]],
         params: Optional[Dict[str, Any]],
         character_ids: Optional[List[str]] = None,
+        mode: str = "standard",
+        story: Optional[Dict[str, Any]] = None,
         start_run: bool = True,
     ) -> VideoProject:
         """落一行项目并为它建一条脚本运行。
@@ -546,6 +564,17 @@ class VideoService:
         clean_idea = (idea or "").strip()
         if not clean_idea:
             raise ValueError("请先写下这条短视频的想法")
+        normalized_cast = self._normalize_character_ids(character_ids)
+        brief = (
+            VideoBrief(
+                mode="drama" if mode == "drama" else "standard",
+                story=story if mode == "drama" else None,
+                duration_s=duration_s or 15,
+            ).model_dump()
+            if mode == "drama" or duration_s
+            else {}
+        )
+        brief = normalize_brief(brief, normalized_cast)
 
         project = VideoProject(
             owner_id=self._owner_id,
@@ -553,15 +582,13 @@ class VideoService:
             platform=platform,
             idea=clean_idea,
             requirement=(requirement or "").strip()[:512] or None,
-            brief=(
-                VideoBrief(duration_s=duration_s).model_dump() if duration_s else {}
-            ),
+            brief=brief,
             script="",
             style=VideoStyle(**(style or {})).model_dump() if style else {},
             params=VideoParams(**(params or {})).model_dump(),
             publish={},
             # 建档时就选好的项目角色组：未知 id 在归一阶段丢掉，脚本运行直接能用。
-            character_ids=self._normalize_character_ids(character_ids),
+            character_ids=normalized_cast,
         )
         self._db.add(project)
         self._db.commit()
@@ -598,7 +625,12 @@ class VideoService:
         if fields.get("requirement") is not None:
             project.requirement = str(fields["requirement"]).strip()[:512] or None
         if fields.get("brief") is not None:
-            project.brief = VideoBrief(**fields["brief"]).model_dump()
+            brief = VideoBrief(**fields["brief"]).model_dump()
+            if brief.get("mode") == "drama" and isinstance(brief.get("story"), dict):
+                # 镜 → 节拍只随镜头整批提交，避免项目先落、镜头失败后留下错配。
+                current_story = (project.brief or {}).get("story") or {}
+                brief["story"]["shot_beats"] = list(current_story.get("shot_beats") or [])
+            project.brief = brief
         if fields.get("script") is not None:
             project.script = str(fields["script"])
         if fields.get("style") is not None:
@@ -610,6 +642,7 @@ class VideoService:
         if fields.get("character_ids") is not None:
             # 空列表也是显式语义（清空角色组），所以认 None 而不是 falsy。
             project.character_ids = self._normalize_character_ids(fields["character_ids"])
+        project.brief = normalize_brief(project.brief, project.character_ids)
 
         self._db.commit()
         self._db.refresh(project)
@@ -733,9 +766,9 @@ class VideoService:
         仍从零定；不一致才说明是人拍板的，必须带进这一轮。不这样区分，
         「改完钩子直接重新生成」会被模型再随机定一遍，看起来就像白改。
         """
-        current = VideoBrief(**(project.brief or {}))
+        current = VideoBrief(**normalize_brief(project.brief, project.character_ids))
         run = latest_run(self._db, self._owner_id, SUBJECT_VIDEO_PROJECT, project.id)
-        produced = self._brief_of_run(run.id) if run else {}
+        produced = self._brief_of_run(run.id, project.character_ids) if run else {}
         lines: List[str] = []
         for key, label in _BRIEF_FIELD_LABELS.items():
             value = getattr(current, key)
@@ -743,6 +776,8 @@ class VideoService:
                 continue
             if key == "structure":
                 text = " → ".join(item.strip() for item in value if str(item).strip())
+            elif key == "story":
+                text = json.dumps(value, ensure_ascii=False, sort_keys=True) if value else ""
             else:
                 text = str(value or "").strip()
             if text:
@@ -755,7 +790,9 @@ class VideoService:
             + "\n\n"
         )
 
-    async def run_script(self, project_id: int) -> None:
+    async def run_script(
+        self, project_id: int, expected_mode: Optional[str] = None
+    ) -> None:
         """后台任务体：跑发起时建好的那条运行，把两步产物落到项目与镜头行上。
 
         失败去处分两层：流程本身跑挂了原因已经在运行行上；镜头一行都没落下来这类
@@ -768,6 +805,7 @@ class VideoService:
         if run is None:
             logger.error("video project has no run to execute: id=%s", project_id)
             return
+        run_mode = expected_mode or str((project.brief or {}).get("mode") or "standard")
         logger.info(
             "video script generation started: id=%s run=%s owner=%s title=%r",
             project_id,
@@ -784,9 +822,16 @@ class VideoService:
             if not shots:
                 raise ValueError("模型没有产出任何合法镜头，请重新生成或换个说法")
 
-            merged = dict(project.brief or {})
-            merged.update(self._brief_of_run(run.id))
-            project.brief = merged
+            self._db.refresh(project)
+            current_mode = str((project.brief or {}).get("mode") or "standard")
+            if current_mode != run_mode:
+                raise ValueError("生成期间内容模式已切换，本轮结果未覆盖项目，请重新生成")
+
+            brief = self._brief_after_run(project, run.id, len(shots))
+            story_error = drama_story_error(brief, project.character_ids)
+            if story_error:
+                raise ValueError(story_error)
+            project.brief = brief
             project.script = text_of(script.get("narration"), 20000)
 
             publish = dict(project.publish or {})
@@ -800,7 +845,13 @@ class VideoService:
 
             # 镜头整包替换：脚本重跑出来的是另一套分镜，逐镜对齐既没有依据，
             # 也会让用户以为上一次的首帧还挂在新镜头上。
-            self.save_shots(project_id, shots)
+            self.save_shots(
+                project_id,
+                shots,
+                shot_beats=[str(shot.get("beat_id") or "") for shot in shots]
+                if brief.get("mode") == "drama"
+                else None,
+            )
             logger.info(
                 "video script generation finished: id=%s shots=%s elapsed=%.1fs",
                 project_id,
@@ -817,7 +868,9 @@ class VideoService:
             )
             fail_run(self._db, self._owner_id, run.id, model_error_text(exc))
 
-    def _brief_of_run(self, run_id: int) -> Dict[str, Any]:
+    def _brief_of_run(
+        self, run_id: int, character_ids: Optional[Sequence[str]] = None
+    ) -> Dict[str, Any]:
         """读策划那一步的产物。
 
         只取这一层认识的那几个键（``VideoBrief`` 的字段）：模型多写的东西不进库，
@@ -833,15 +886,33 @@ class VideoService:
         )
         if row is None or not isinstance(row.parsed, dict):
             return {}
-        return VideoBrief(**{
+        raw = {
             key: value
             for key, value in row.parsed.items()
             if key in VideoBrief.model_fields
-        }).model_dump()
+        }
+        return VideoBrief(**normalize_brief(raw, character_ids)).model_dump()
+
+    def _brief_after_run(
+        self, project: VideoProject, run_id: int, shot_count: int
+    ) -> Dict[str, Any]:
+        merged = dict(project.brief or {})
+        produced = self._brief_of_run(run_id, project.character_ids)
+        if merged.get("mode") == "drama":
+            produced["mode"] = "drama"
+            if not produced.get("story"):
+                produced["story"] = merged.get("story")
+        merged.update(produced)
+        return normalize_brief(merged, project.character_ids, shot_count)
 
     # -- 镜头 -----------------------------------------------------------------
 
-    def save_shots(self, project_id: int, shots: List[Dict[str, Any]]) -> VideoProject:
+    def save_shots(
+        self,
+        project_id: int,
+        shots: List[Dict[str, Any]],
+        shot_beats: Optional[List[str]] = None,
+    ) -> VideoProject:
         """整批保存镜头：``id`` 命中就改，没有就建，不在列表里的删。
 
         ``sort_order`` 与 ``start_s`` 都由这里的数组顺序重算——时间轴上的位置是
@@ -850,6 +921,10 @@ class VideoService:
         project = self.get_project(project_id)
         if len(shots) > settings.VIDEO_MAX_SHOTS:
             raise ValueError(f"一个项目最多 {settings.VIDEO_MAX_SHOTS} 个镜头")
+        if shot_beats is None and any("beat_id" in item for item in shots):
+            shot_beats = [str(item.get("beat_id") or "") for item in shots]
+        if shot_beats is not None and len(shot_beats) != len(shots):
+            raise ValueError("节拍映射数量必须与镜头数量一致")
 
         # 素材引用先在写入侧对一遍库：别人的 id、已经删掉的 id、模型编出来的 id 一律
         # 丢掉。留着它，报错要等到渲染那一刻才在「素材路径不合法」这种地方炸出来。
@@ -903,6 +978,11 @@ class VideoService:
         for stale_id, row in existing.items():
             if stale_id not in kept:
                 self._db.delete(row)
+        if (project.brief or {}).get("mode") == "drama":
+            brief = normalize_brief(project.brief, project.character_ids, len(wanted))
+            if shot_beats is not None:
+                brief["story"]["shot_beats"] = list(shot_beats)
+            project.brief = brief
         self._db.commit()
         logger.info(
             "video shots saved: project=%s owner=%s shots=%s duration=%ss",
@@ -1732,6 +1812,8 @@ class VideoService:
             for key, value in (project.brief or {}).items()
             if key in VideoBrief.model_fields
         }
+        stored = normalize_brief(stored, project.character_ids, len(rows))
+        brief = VideoBrief(**stored)
         style = {
             key: value
             for key, value in (project.style or {}).items()
@@ -1751,7 +1833,7 @@ class VideoService:
             **base.model_dump(),
             idea=project.idea or "",
             requirement=project.requirement or "",
-            brief=VideoBrief(**stored),
+            brief=brief,
             script=project.script or "",
             style=VideoStyle(**style),
             params=VideoParams(**params),
@@ -1759,6 +1841,7 @@ class VideoService:
             # 旧库补列前读到 NULL，按空角色组兜底；已删除角色的残留 id 原样带出，
             # 前端按「人物已删除」占位，下一次保存经 _normalize_character_ids 清掉。
             character_ids=[str(item) for item in (project.character_ids or [])],
+            drama_checkup=self._drama_checkup(project, rows, brief),
             shots=[
                 VideoShotOut(
                     id=row.id,
@@ -1780,10 +1863,38 @@ class VideoService:
                 )
                 for row in rows
             ],
-            script_run=self._script_run_out(run),
+            script_run=self._script_run_out(run, project),
         )
 
-    def _script_run_out(self, run: Optional[WorkflowRun]) -> Optional[VideoScriptRunOut]:
+    def _drama_checkup(
+        self, project: VideoProject, rows: Sequence[VideoShot], brief: VideoBrief
+    ) -> VideoDramaCheckup:
+        if brief.mode != "drama":
+            return VideoDramaCheckup()
+        cast = self._characters().characters_for(
+            [str(item) for item in (project.character_ids or [])]
+        )
+        names = {str(key): row.name for key, row in cast.items()}
+        shot_rows = [
+            {
+                "dialogue": row.dialogue or "",
+                "action": row.action or "",
+                "scene": row.scene or "",
+            }
+            for row in rows
+        ]
+        return VideoDramaCheckup(
+            **drama_checkup(
+                brief.model_dump(),
+                shot_rows,
+                [str(item) for item in (project.character_ids or [])],
+                names,
+            )
+        )
+
+    def _script_run_out(
+        self, run: Optional[WorkflowRun], project: VideoProject
+    ) -> Optional[VideoScriptRunOut]:
         """把脚本运行翻译成工作台要的两步现场：谁在跑、各自跑了多久。
 
         网关日志一次调用一行，这条流程有两行；只报其中一行会让人以为整个生成
@@ -1807,11 +1918,14 @@ class VideoService:
                 )
                 for row in rows
             ],
-            checkup=self._script_checkup(run, rows),
+            checkup=self._script_checkup(run, rows, project),
         )
 
     def _script_checkup(
-        self, run: WorkflowRun, rows: Sequence[WorkflowRunStep]
+        self,
+        run: WorkflowRun,
+        rows: Sequence[WorkflowRunStep],
+        project: VideoProject,
     ) -> Optional[VideoScriptCheckup]:
         """从运行步骤的原始产物现算体检报告。
 
@@ -1831,8 +1945,21 @@ class VideoService:
             value = brief_row.parsed.get("duration_s")
             if isinstance(value, int) and not isinstance(value, bool):
                 target_s = value
+        cast_ids = [str(item) for item in (project.character_ids or [])]
+        shot_rows = shots_from_model(script_row.parsed.get("shots"))
+        brief = self._brief_after_run(project, run.id, len(shot_rows))
+        drama_issues: List[Dict[str, Any]] = []
+        if brief.get("mode") == "drama":
+            cast = self._characters().characters_for(cast_ids)
+            drama_issues = drama_checkup(
+                brief,
+                shot_rows,
+                cast_ids,
+                {str(key): row.name for key, row in cast.items()},
+            )["issues"]
         return VideoScriptCheckup(
-            **checkup_from_model(script_row.parsed, target_s)
+            **checkup_from_model(script_row.parsed, target_s),
+            drama_issues=drama_issues,
         )
 
 

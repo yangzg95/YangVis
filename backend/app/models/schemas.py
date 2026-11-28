@@ -3100,9 +3100,43 @@ class VideoStyle(BaseModel):
     palette: str = Field(default="", max_length=128)
 
 
+class VideoStoryConflict(BaseModel):
+    party_ids: List[str] = Field(default_factory=list, max_length=10)
+    stake: str = Field(default="", max_length=256)
+    turn: str = Field(default="", max_length=256)
+    outcome: str = Field(default="", max_length=256)
+
+
+class VideoCastGoal(BaseModel):
+    character_id: str = Field(default="", max_length=32)
+    want: str = Field(default="", max_length=256)
+    obstacle: str = Field(default="", max_length=256)
+
+
+class VideoStoryBeat(BaseModel):
+    id: str = Field(default="", max_length=32)
+    title: str = Field(default="", max_length=64)
+    goal: str = Field(default="", max_length=256)
+    turn: str = Field(default="", max_length=256)
+    outcome: str = Field(default="", max_length=256)
+    party_ids: List[str] = Field(default_factory=list, max_length=10)
+    duration_s: int = Field(default=5, ge=4, le=60)
+
+
+class VideoStory(BaseModel):
+    logline: str = Field(default="", max_length=512)
+    relationships: List[str] = Field(default_factory=list, max_length=8)
+    conflict: VideoStoryConflict = Field(default_factory=VideoStoryConflict)
+    cast_goals: List[VideoCastGoal] = Field(default_factory=list, max_length=10)
+    beats: List[VideoStoryBeat] = Field(default_factory=list, max_length=6)
+    shot_beats: List[str] = Field(default_factory=list, max_length=60)
+
+
 class VideoBrief(BaseModel):
     """创作卡：脚本流程第一步的产物，也就是「这条片子凭什么让人看完」。"""
 
+    mode: Literal["standard", "drama"] = "standard"
+    story: Optional[VideoStory] = None
     hook_type: str = Field(default="", max_length=16)
     hook: str = Field(default="", max_length=128)
     audience: str = Field(default="", max_length=256)
@@ -3464,6 +3498,17 @@ class VideoDurationAdjustment(BaseModel):
     duration_s: int
 
 
+class VideoDramaIssue(BaseModel):
+    code: str = Field(default="", max_length=64)
+    message: str = Field(default="", max_length=512)
+    shot: Optional[int] = None
+    beat_id: Optional[str] = None
+
+
+class VideoDramaCheckup(BaseModel):
+    issues: List[VideoDramaIssue] = Field(default_factory=list)
+
+
 class VideoScriptCheckup(BaseModel):
     """脚本生成后的确定性体检：不阻断保存，只把清洗层替模型做的决定摆给用户看。
 
@@ -3476,6 +3521,7 @@ class VideoScriptCheckup(BaseModel):
     delta_s: Optional[int] = None
     adjusted: List[VideoDurationAdjustment] = Field(default_factory=list)
     dropped_shots: int = 0
+    drama_issues: List[VideoDramaIssue] = Field(default_factory=list)
 
 
 class VideoScriptRunOut(BaseModel):
@@ -3538,6 +3584,8 @@ class VideoProjectDetail(VideoProjectItem):
     # config.CHARACTER_MAX_PER_PROJECT 裁，这里只挡「一次请求塞爆」。
     character_ids: List[str] = Field(default_factory=list, max_length=10)
     shots: List[VideoShotOut] = Field(default_factory=list)
+    # 当前项目的剧情体检：随 brief / 角色 / 分镜实时计算，不读历史运行快照。
+    drama_checkup: VideoDramaCheckup = Field(default_factory=VideoDramaCheckup)
     # 最近一次脚本生成的现场；还没生成过（老项目直接改分镜）时为 None。
     script_run: Optional[VideoScriptRunOut] = None
 
@@ -3555,6 +3603,9 @@ class VideoProjectCreate(BaseModel):
     params: Optional[VideoParams] = None
     # 出场角色：建档时就选好，脚本生成会带上角色档案。未知 id 由服务层丢弃。
     character_ids: List[str] = Field(default_factory=list, max_length=10)
+    mode: Literal["standard", "drama"] = "standard"
+    # 剧情模式只先给冲突种子，人物目标与节拍由策划师补全。
+    story: Optional[VideoStory] = None
 
 
 class VideoProjectUpdate(BaseModel):
@@ -3576,6 +3627,8 @@ class VideoShotsSave(BaseModel):
     # 上限比 settings.VIDEO_MAX_SHOTS 宽：那条是「模型能产出多少镜」的闸门，
     # 这里是「别把一次请求塞进几百行」的闸门，服务层再按前者裁。
     shots: List[VideoShotIn] = Field(default_factory=list, max_length=60)
+    # 剧情模式的「镜 → 节拍」映射，与 shots 等长；旧客户端不传时保留原映射。
+    shot_beats: Optional[List[str]] = Field(default=None, max_length=60)
 
 
 class TtsPreviewIn(BaseModel):

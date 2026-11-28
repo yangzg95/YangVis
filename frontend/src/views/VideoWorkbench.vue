@@ -19,7 +19,7 @@
         <a-button size="small" @click="goToMaterials">
           <PictureOutlined /> 素材库
         </a-button>
-        <a-button size="small" :loading="generating" @click="onRegenerate">
+        <a-button size="small" :loading="generating" :disabled="projectLoading" @click="onRegenerate">
           <ReloadOutlined /> 重新生成脚本
         </a-button>
         <a-tooltip :title="renderBlockHint">
@@ -58,7 +58,7 @@
             </a-menu>
           </template>
         </a-dropdown>
-        <a-button size="small" :loading="saving" type="primary" @click="onSave">
+        <a-button size="small" :loading="saving" :disabled="projectLoading" type="primary" @click="onSave">
           <SaveOutlined /> 保存
         </a-button>
       </a-space>
@@ -179,6 +179,19 @@
         <a-tabs v-model:activeKey="editorTab" size="small" class="wb-tabs">
           <a-tab-pane key="shot" tab="这一镜">
             <a-form v-if="current" layout="vertical" class="pane-form">
+              <div v-if="brief.mode === 'drama'" class="form-section">
+                <a-form-item label="所属剧情节拍">
+                  <a-select
+                    :value="currentBeatId"
+                    :options="beatOptions"
+                    allow-clear
+                    placeholder="给这一镜挂一个节拍"
+                    style="width: 100%"
+                    @change="setCurrentBeat"
+                  />
+                  <div class="hint">分镜按节拍推进，才容易看出冲突有没有升级、结果有没有落地。</div>
+                </a-form-item>
+              </div>
               <div class="form-section">
                 <a-row :gutter="12">
                   <a-col :span="12">
@@ -458,6 +471,18 @@
 
               <div class="form-section">
                 <div class="form-section-title">创作卡</div>
+                <a-form-item label="内容模式">
+                  <a-radio-group
+                    v-model:value="brief.mode"
+                    button-style="solid"
+                    size="small"
+                    @change="onBriefModeChange"
+                  >
+                    <a-radio-button value="standard">单线表达</a-radio-button>
+                    <a-radio-button value="drama">剧情对手戏</a-radio-button>
+                  </a-radio-group>
+                  <div class="hint">切换为剧情模式后，可编辑冲突链、人物目标与节拍；下一次重新生成会按这些约束产出。</div>
+                </a-form-item>
                 <div class="hint section-hint">
                   保存后，下一次「重新生成脚本」会按这张卡切分镜；没保存的改动不参与。
                 </div>
@@ -549,6 +574,165 @@
                     @change="dirtyProject = true"
                   />
                 </a-form-item>
+              </div>
+
+              <div v-if="brief.mode === 'drama' && brief.story" class="form-section">
+                <div class="form-section-title">剧情设定</div>
+                <a-alert
+                  v-if="dramaCheckup.issues.length"
+                  type="warning"
+                  show-icon
+                  class="drama-checkup"
+                  message="剧情体检（不阻断，可继续手改）"
+                >
+                  <template #description>
+                    <p v-for="(issue, index) in dramaCheckup.issues" :key="index" class="checkup-line">
+                      {{ issue.message }}
+                    </p>
+                  </template>
+                </a-alert>
+                <a-form-item label="一句话故事" required>
+                  <a-textarea
+                    v-model:value="brief.story.logline"
+                    :rows="2"
+                    :maxlength="512"
+                    placeholder="谁想要什么，谁挡住他，最后发生了什么变化"
+                    @change="dirtyProject = true"
+                  />
+                </a-form-item>
+                <a-form-item label="人物关系（每行一条）">
+                  <a-textarea
+                    :value="relationshipsText"
+                    :rows="2"
+                    :maxlength="512"
+                    placeholder="同事&#10;上下级"
+                    @update:value="setRelationships"
+                  />
+                </a-form-item>
+                <div class="subsection-title">冲突链</div>
+                <a-form-item label="冲突双方" required>
+                  <a-select
+                    v-model:value="brief.story.conflict.party_ids"
+                    mode="multiple"
+                    :max-tag-count="4"
+                    :options="castOptions"
+                    placeholder="至少选两个出场角色"
+                    option-filter-prop="label"
+                    show-search
+                    allow-clear
+                    @change="dirtyProject = true"
+                  />
+                </a-form-item>
+                <a-row :gutter="12">
+                  <a-col :span="12">
+                    <a-form-item label="冲突筹码">
+                      <a-input
+                        v-model:value="brief.story.conflict.stake"
+                        :maxlength="256"
+                        placeholder="双方在争什么"
+                        @change="dirtyProject = true"
+                      />
+                    </a-form-item>
+                  </a-col>
+                  <a-col :span="12">
+                    <a-form-item label="关键转折">
+                      <a-input
+                        v-model:value="brief.story.conflict.turn"
+                        :maxlength="256"
+                        placeholder="什么事件让局势变化"
+                        @change="dirtyProject = true"
+                      />
+                    </a-form-item>
+                  </a-col>
+                </a-row>
+                <a-form-item label="结局方向">
+                  <a-input
+                    v-model:value="brief.story.conflict.outcome"
+                    :maxlength="256"
+                    placeholder="冲突最后怎么落"
+                    @change="dirtyProject = true"
+                  />
+                </a-form-item>
+
+                <div class="subsection-title">人物目标</div>
+                <div v-if="brief.story.cast_goals.length" class="story-card-list">
+                  <div v-for="(goal, index) in brief.story.cast_goals" :key="index" class="story-card">
+                    <div class="story-card-head">
+                      <span>目标 {{ index + 1 }}</span>
+                      <a-button size="small" type="text" danger @click="removeCastGoal(index)">删除</a-button>
+                    </div>
+                    <a-select
+                      v-model:value="goal.character_id"
+                      :options="castOptions"
+                      placeholder="选择角色"
+                      style="width: 100%"
+                      @change="dirtyProject = true"
+                    />
+                    <a-input
+                      v-model:value="goal.want"
+                      :maxlength="256"
+                      placeholder="这个角色想要什么"
+                      @change="dirtyProject = true"
+                    />
+                    <a-input
+                      v-model:value="goal.obstacle"
+                      :maxlength="256"
+                      placeholder="谁或什么在阻止他"
+                      @change="dirtyProject = true"
+                    />
+                  </div>
+                </div>
+                <a-button size="small" :disabled="brief.story.cast_goals.length >= 10" @click="addCastGoal">
+                  <PlusOutlined /> 加一个人物目标
+                </a-button>
+
+                <div class="subsection-title">剧情节拍</div>
+                <div v-if="brief.story.beats.length" class="story-card-list">
+                  <div v-for="(beat, index) in brief.story.beats" :key="beat.id || index" class="story-card story-card--beat">
+                    <div class="story-card-head">
+                      <span>节拍 {{ index + 1 }}</span>
+                      <a-button size="small" type="text" danger @click="removeBeat(index)">删除</a-button>
+                    </div>
+                    <a-row :gutter="8">
+                      <a-col :span="6">
+                        <a-input :value="beat.id" :maxlength="32" placeholder="b1" disabled />
+                      </a-col>
+                      <a-col :span="18">
+                        <a-input v-model:value="beat.title" :maxlength="64" placeholder="节拍标题" @change="dirtyProject = true" />
+                      </a-col>
+                    </a-row>
+                    <a-input v-model:value="beat.goal" :maxlength="256" placeholder="这一幕要完成什么" @change="dirtyProject = true" />
+                    <a-input v-model:value="beat.turn" :maxlength="256" placeholder="局势如何变化" @change="dirtyProject = true" />
+                    <a-input v-model:value="beat.outcome" :maxlength="256" placeholder="这一幕结束时的结果" @change="dirtyProject = true" />
+                    <a-row :gutter="8">
+                      <a-col :span="16">
+                        <a-select
+                          v-model:value="beat.party_ids"
+                          mode="multiple"
+                          :max-tag-count="3"
+                          :options="castOptions"
+                          placeholder="参与角色"
+                          option-filter-prop="label"
+                          @change="dirtyProject = true"
+                        />
+                      </a-col>
+                      <a-col :span="8">
+                        <a-input-number
+                          v-model:value="beat.duration_s"
+                          :min="4"
+                          :max="60"
+                          :step="1"
+                          style="width: 100%"
+                          @change="dirtyProject = true"
+                        />
+                      </a-col>
+                    </a-row>
+                  </div>
+                </div>
+                <a-button size="small" :disabled="brief.story.beats.length >= 6" @click="addBeat">
+                  <PlusOutlined /> 加一个节拍
+                </a-button>
+                <div class="hint">建议 2-6 个节拍：建立冲突 → 对抗升级 → 转折 → 结果。每个镜头在「这一镜」里挂到对应节拍。</div>
               </div>
 
               <div class="form-section">
@@ -1284,6 +1468,7 @@ import {
   type PublishJob,
   type PublishJobStatus,
   type VideoBrief,
+  type VideoDramaCheckup,
   type VideoGenMode,
   type VideoParams,
   type VideoPlatform,
@@ -1294,6 +1479,8 @@ import {
   type VideoScriptStep,
   type VideoShot,
   type VideoShotInput,
+  type VideoStory,
+  type VideoStoryBeat,
   type VideoStyle,
 } from '@/api'
 import MaterialPicker from '@/components/videos/MaterialPicker.vue'
@@ -1376,6 +1563,7 @@ const idea = ref('')
 const requirement = ref('')
 const script = ref('')
 const brief = reactive<VideoBrief>({
+  mode: 'standard',
   hook_type: '',
   hook: '',
   audience: '',
@@ -1383,6 +1571,7 @@ const brief = reactive<VideoBrief>({
   structure: [],
   duration_s: 15,
   risk_notes: '',
+  story: null,
 })
 const style = reactive<VideoStyle>({ visual_style: '', persona: '', palette: '' })
 const params = reactive<VideoParams>({
@@ -1414,6 +1603,7 @@ const castPickerOpen = ref(false)
 const coverUrl = ref('')
 /** 最近一次脚本生成的现场：两步串行，各自的状态与耗时都由运行行给。 */
 const scriptRun = ref<VideoScriptRun | null>(null)
+const dramaCheckup = ref<VideoDramaCheckup>({ issues: [] })
 /** 最近一次成片合成作业；从没合成过为 null，历史在服务端表里。 */
 const publishJob = ref<PublishJob | null>(null)
 /** 合成按钮自己的点击态：请求回来前防重复点，作业本身的进度看 publishJob。 */
@@ -1429,7 +1619,10 @@ const editorTab = ref<'shot' | 'film'>('shot')
 const dirtyProject = ref(false)
 const dirtyShots = ref(false)
 const saving = ref(false)
+const projectLoading = ref(false)
 const loadError = ref('')
+let loadSeq = 0
+let projectEpoch = 0
 const imageReady = ref(true)
 const videoReady = ref(true)
 /** 配音是可选能力：默认可用（不拦页面），只有开了配音开关才拿它做前置提示。 */
@@ -1518,6 +1711,7 @@ const scriptCheckupMessages = computed<string[]>(() => {
   if (checkup.dropped_shots) {
     lines.push(`模型给的 ${checkup.dropped_shots} 个镜头因缺首帧提示词被丢弃，没进分镜列表`)
   }
+  lines.push(...(checkup.drama_issues ?? []).map((issue) => issue.message))
   return lines
 })
 /** 这次要发出去的镜头：只认显式勾选，打开确认屏时默认全选。 */
@@ -1718,6 +1912,16 @@ const castChips = computed<CastChip[]>(() =>
     }
   }),
 )
+const castOptions = computed(() =>
+  castChips.value.filter((item) => !item.missing).map((item) => ({ value: item.id, label: item.name })),
+)
+const beatOptions = computed(() =>
+  (brief.story?.beats ?? [])
+    .filter((beat) => beat.id)
+    .map((beat) => ({ value: beat.id, label: `${beat.id} · ${beat.title || '未命名节拍'}` })),
+)
+const currentBeatId = computed(() => brief.story?.shot_beats[selected.value] || '')
+const relationshipsText = computed(() => (brief.story?.relationships ?? []).join('\n'))
 const canRenderOne = computed(
   () =>
     Boolean(current.value) &&
@@ -1797,6 +2001,8 @@ function applyDetail(detail: VideoProjectDetail) {
   requirement.value = detail.requirement
   script.value = detail.script
   Object.assign(brief, detail.brief)
+  brief.mode = detail.brief.mode ?? 'standard'
+  brief.story = detail.brief.mode === 'drama' ? detail.brief.story ?? emptyStory() : null
   if (!Array.isArray(brief.structure)) brief.structure = []
   Object.assign(style, detail.style)
   Object.assign(params, detail.params)
@@ -1805,8 +2011,13 @@ function applyDetail(detail: VideoProjectDetail) {
   // 下次保存由后端归一化清掉，不在覆盖时悄悄改用户面前的数据。
   castIds.value = Array.isArray(detail.character_ids) ? [...detail.character_ids] : []
   shots.value = detail.shots
+  if (brief.story) {
+    ensureStory()
+    alignShotBeats()
+  }
   coverUrl.value = detail.cover_url
   scriptRun.value = detail.script_run
+  dramaCheckup.value = detail.drama_checkup ?? { issues: [] }
   publishJob.value = detail.publish_job
   if (selected.value >= detail.shots.length) selected.value = Math.max(0, detail.shots.length - 1)
   dirtyProject.value = false
@@ -1815,13 +2026,85 @@ function applyDetail(detail: VideoProjectDetail) {
   applyFocus()
 }
 
+function resetProjectState() {
+  projectEpoch += 1
+  loadSeq += 1
+  title.value = ''
+  platform.value = 'douyin'
+  state.value = 'analyzing'
+  idea.value = ''
+  requirement.value = ''
+  script.value = ''
+  Object.assign(brief, {
+    mode: 'standard',
+    hook_type: '',
+    hook: '',
+    audience: '',
+    goal: '',
+    structure: [],
+    duration_s: 15,
+    risk_notes: '',
+    story: null,
+  })
+  Object.assign(style, { visual_style: '', persona: '', palette: '' })
+  Object.assign(params, {
+    ratio: '9:16',
+    resolution: '720p',
+    watermark: false,
+    generate_audio: false,
+    image_size: '2K',
+    tts_enabled: false,
+    tts_voice: '',
+    tts_speed: 1.0,
+    chain_clips: true,
+  })
+  Object.assign(publish, { title_candidates: [], tags: [], cover_prompt: '' })
+  shots.value = []
+  castIds.value = []
+  castPickerOpen.value = false
+  coverUrl.value = ''
+  scriptRun.value = null
+  dramaCheckup.value = { issues: [] }
+  publishJob.value = null
+  selected.value = 0
+  editorTab.value = 'shot'
+  dirtyProject.value = false
+  dirtyShots.value = false
+  loadError.value = ''
+  pickerOpen.value = false
+  renderModal.value = false
+  clipModal.value = false
+  picked.value = []
+  referencePrevious.value = false
+}
+
 async function load(quiet = false) {
+  const requestSeq = ++loadSeq
+  const requestedProjectId = projectId.value
+  const requestedEpoch = projectEpoch
+  projectLoading.value = true
   try {
-    const detail = await videosApi.detail(projectId.value)
+    const detail = await videosApi.detail(requestedProjectId)
+    if (
+      requestSeq !== loadSeq ||
+      requestedProjectId !== projectId.value ||
+      requestedEpoch !== projectEpoch
+    ) {
+      return
+    }
     applyDetail(detail)
     loadError.value = ''
   } catch (err) {
-    if (!quiet) loadError.value = errorText(err, '载入失败')
+    if (
+      requestSeq === loadSeq &&
+      requestedProjectId === projectId.value &&
+      requestedEpoch === projectEpoch &&
+      !quiet
+    ) {
+      loadError.value = errorText(err, '载入失败')
+    }
+  } finally {
+    if (requestSeq === loadSeq) projectLoading.value = false
   }
 }
 
@@ -1937,6 +2220,7 @@ function addShot() {
     return
   }
   shots.value.push(blankShot())
+  if (brief.story) brief.story.shot_beats.push('')
   selected.value = shots.value.length - 1
   markShotDirty()
 }
@@ -1983,12 +2267,19 @@ function reorderShot(from: number, to: number) {
   const [row] = rows.splice(from, 1)
   rows.splice(to, 0, row)
   shots.value = rows
+  if (brief.story) {
+    const mapping = brief.story.shot_beats.slice()
+    const [beatId] = mapping.splice(from, 1)
+    mapping.splice(to, 0, beatId)
+    brief.story.shot_beats = mapping
+  }
   selected.value = to
   markShotDirty()
 }
 
 function removeShot(index: number) {
   shots.value.splice(index, 1)
+  if (brief.story) brief.story.shot_beats.splice(index, 1)
   selected.value = Math.max(0, Math.min(selected.value, shots.value.length - 1))
   markShotDirty()
 }
@@ -2007,6 +2298,136 @@ function addSegment() {
 function removeSegment(index: number) {
   brief.structure.splice(index, 1)
   dirtyProject.value = true
+}
+
+function emptyStory(): VideoStory {
+  return {
+    logline: '',
+    relationships: [],
+    conflict: { party_ids: [], stake: '', turn: '', outcome: '' },
+    cast_goals: [],
+    beats: [],
+    shot_beats: [],
+  }
+}
+
+function ensureStory(): VideoStory {
+  if (!brief.story) {
+    brief.story = emptyStory()
+    return brief.story
+  }
+  const base = emptyStory()
+  brief.story = {
+    ...base,
+    ...brief.story,
+    conflict: { ...base.conflict, ...brief.story.conflict },
+    cast_goals: brief.story.cast_goals ?? [],
+    beats: brief.story.beats ?? [],
+    shot_beats: brief.story.shot_beats ?? [],
+  }
+  return brief.story
+}
+
+function alignShotBeats() {
+  if (!brief.story) return
+  const mapping = brief.story.shot_beats
+  while (mapping.length < shots.value.length) mapping.push('')
+  if (mapping.length > shots.value.length) mapping.splice(shots.value.length)
+}
+
+function onBriefModeChange() {
+  if (brief.mode === 'drama') {
+    ensureStory()
+    dirtyProject.value = true
+    return
+  }
+  const story = brief.story
+  const hasStoryContent =
+    story &&
+    (story.logline.trim() ||
+      story.relationships.length > 0 ||
+      story.conflict.party_ids.length > 0 ||
+      story.conflict.stake.trim() ||
+      story.conflict.turn.trim() ||
+      story.conflict.outcome.trim() ||
+      story.cast_goals.length > 0 ||
+      story.beats.length > 0 ||
+      story.shot_beats.some(Boolean))
+  if (!hasStoryContent) {
+    brief.story = null
+    dirtyProject.value = true
+    return
+  }
+  Modal.confirm({
+    title: '切换为单线表达？',
+    content: '当前剧情链、人物目标与节拍会从创作卡移除；取消可保留并继续编辑。',
+    okText: '继续切换',
+    cancelText: '保留剧情',
+    onOk() {
+      brief.story = null
+      dirtyProject.value = true
+    },
+    onCancel() {
+      brief.mode = 'drama'
+    },
+  })
+}
+
+function setRelationships(value: string) {
+  const story = ensureStory()
+  story.relationships = value
+    .split('\n')
+    .map((item) => item.trim())
+    .filter(Boolean)
+  dirtyProject.value = true
+}
+
+function setCurrentBeat(value: string) {
+  const story = ensureStory()
+  alignShotBeats()
+  story.shot_beats[selected.value] = value || ''
+  markShotDirty()
+}
+
+function addCastGoal() {
+  const story = ensureStory()
+  if (story.cast_goals.length >= 10) return
+  story.cast_goals.push({ character_id: castIds.value[0] || '', want: '', obstacle: '' })
+  dirtyProject.value = true
+}
+
+function removeCastGoal(index: number) {
+  ensureStory().cast_goals.splice(index, 1)
+  dirtyProject.value = true
+}
+
+function addBeat() {
+  const story = ensureStory()
+  if (story.beats.length >= 6) return
+  const usedIds = new Set(story.beats.map((item) => item.id))
+  let suffix = 1
+  while (usedIds.has(`b${suffix}`)) suffix += 1
+  const beat: VideoStoryBeat = {
+    id: `b${suffix}`,
+    title: '',
+    goal: '',
+    turn: '',
+    outcome: '',
+    party_ids: [],
+    duration_s: 5,
+  }
+  story.beats.push(beat)
+  dirtyProject.value = true
+}
+
+function removeBeat(index: number) {
+  const story = ensureStory()
+  const [removed] = story.beats.splice(index, 1)
+  if (removed?.id) {
+    story.shot_beats = story.shot_beats.map((id) => (id === removed.id ? '' : id))
+  }
+  dirtyProject.value = true
+  markShotDirty()
 }
 
 // ---- 保存 / 脚本 / 渲染 / 字幕 ------------------------------------------------
@@ -2031,12 +2452,21 @@ function shotsInput(): VideoShotInput[] {
 }
 
 function projectPayload() {
+  const story = brief.story
+    ? {
+        ...brief.story,
+        beats: brief.story.beats.map((beat) => ({
+          ...beat,
+          duration_s: Math.max(4, Math.min(60, Number(beat.duration_s) || 5)),
+        })),
+      }
+    : null
   return {
     title: title.value.trim() || undefined,
     platform: platform.value,
     idea: idea.value.trim() || undefined,
     requirement: requirement.value.trim() || undefined,
-    brief: { ...brief, duration_s: Number(brief.duration_s) || 15 },
+    brief: { ...brief, duration_s: Number(brief.duration_s) || 15, story },
     script: script.value,
     style: { ...style },
     params: { ...params },
@@ -2051,16 +2481,29 @@ function projectPayload() {
 }
 
 async function onSave(): Promise<boolean> {
+  const saveProjectId = projectId.value
+  const saveEpoch = projectEpoch
+  const payload = projectPayload()
+  const shouldSaveShots = dirtyShots.value
+  const shotPayload = shouldSaveShots ? shotsInput() : []
+  const beatPayload =
+    shouldSaveShots && payload.brief.mode === 'drama'
+      ? [...(payload.brief.story?.shot_beats ?? [])]
+      : undefined
+  const isCurrentProject = () => saveProjectId === projectId.value && saveEpoch === projectEpoch
   saving.value = true
   try {
-    let detail = await videosApi.save(projectId.value, projectPayload())
-    if (dirtyShots.value) detail = await videosApi.saveShots(projectId.value, shotsInput())
+    let detail = await videosApi.save(saveProjectId, payload)
+    if (shouldSaveShots) {
+      detail = await videosApi.saveShots(saveProjectId, shotPayload, beatPayload)
+    }
+    if (!isCurrentProject()) return false
     // 用服务端规范化的结果对齐：新镜的 id、夹过的时长、截过的提示词都在它那份里。
     applyDetail(detail)
     message.success('已保存')
     return true
   } catch (err) {
-    message.error(errorText(err, '保存失败'))
+    if (isCurrentProject()) message.error(errorText(err, '保存失败'))
     return false
   } finally {
     saving.value = false
@@ -2948,12 +3391,7 @@ watch(
     const id = Number(value)
     if (!id || id === projectId.value) return
     projectId.value = id
-    shots.value = []
-    selected.value = 0
-    editorTab.value = 'shot'
-    dirtyProject.value = false
-    dirtyShots.value = false
-    loadError.value = ''
+    resetProjectState()
     consumeRouteFocus()
     void loadMaterials()
     void loadCharacters()
@@ -3407,6 +3845,40 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
 
 .checkup-line + .checkup-line {
   margin-top: 2px;
+}
+
+.drama-checkup {
+  margin-bottom: 12px;
+}
+
+.subsection-title {
+  margin: 16px 0 8px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.story-card-list {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.story-card {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-2);
+}
+
+.story-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
 }
 
 .job-ops {

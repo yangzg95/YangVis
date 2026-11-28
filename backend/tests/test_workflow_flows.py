@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from sqlalchemy import create_engine, select
@@ -21,6 +22,7 @@ from app.database import Base
 from app.models.entities import (
     MaterialAsset,
     ModelConfig,
+    VideoCharacter,
     VideoProject,
     WorkflowRun,
     WorkflowRunStep,
@@ -573,6 +575,202 @@ def test_video_script_runs_both_steps_through_the_workflow(db, model_call):
     assert [row.image_prompt for row in shots] == ["第一镜画面", "第二镜画面"]
     # 模型给 99 秒就得夹回渲染档的上限：那条镜头根本发不出去。
     assert [row.duration_s for row in shots] == [6, 15]
+
+
+def test_video_drama_mode_generates_story_and_shot_beat_mapping(db, model_call):
+    first = VideoCharacter(
+        owner_id=OWNER, name="林小夏", persona="运营", outfit="西装", features="短发",
+        mime="image/png", size=32, rel_path=f"characters/{OWNER}/a.png",
+    )
+    second = VideoCharacter(
+        owner_id=OWNER, name="周航", persona="设计", outfit="衬衫", features="长发",
+        mime="image/png", size=32, rel_path=f"characters/{OWNER}/b.png",
+    )
+    db.add_all([first, second])
+    db.flush()
+    ids = [str(first.id), str(second.id)]
+    brief_output = json.dumps({
+        "hook_type": "冲突",
+        "hook": "谁说了算",
+        "audience": "职场观众",
+        "goal": "看完转发",
+        "structure": ["争执", "转折", "合作"],
+        "duration_s": 12,
+        "risk_notes": "",
+        "mode": "drama",
+        "story": {
+            "logline": "两个同事争主导权，最后被迫合作",
+            "relationships": ["同事"],
+            "conflict": {"party_ids": ids, "stake": "项目主导权", "turn": "甲方改需求", "outcome": "合作"},
+            "cast_goals": [
+                {"character_id": ids[0], "want": "证明自己", "obstacle": "被抢功"},
+                {"character_id": ids[1], "want": "保住质量", "obstacle": "时间被压缩"},
+            ],
+            "beats": [
+                {"id": "b1", "title": "争方案", "goal": "拿下主导权", "turn": "甲方改需求", "outcome": "结盟", "party_ids": ids, "duration_s": 6},
+                {"id": "b2", "title": "一起交付", "goal": "按时完成", "turn": "", "outcome": "成功", "party_ids": ids, "duration_s": 6},
+            ],
+        },
+    }, ensure_ascii=False)
+    script_output = json.dumps({
+        "title": "谁说了算",
+        "narration": "林小夏：按我的方案来。周航：先听甲方的新需求。",
+        "tags": ["职场", "合作"],
+        "cover_prompt": "两个同事在办公室争方案",
+        "shots": [
+            {"image_prompt": "办公室两人争方案", "video_prompt": "镜头推近，两人对视", "duration_s": 6,
+             "scene": "办公室", "scene_key": "办公室工位", "dialogue": "林小夏：按我的方案来。\n周航：先听甲方的新需求。",
+             "action": "林小夏与周航争方案", "beat_id": "b1"},
+            {"image_prompt": "两人一起改方案", "video_prompt": "镜头缓慢环绕", "duration_s": 6,
+             "scene": "办公室", "scene_key": "办公室工位", "dialogue": "林小夏：一起改。\n周航：来得及。",
+             "action": "林小夏与周航合作", "beat_id": "b2"},
+        ],
+    }, ensure_ascii=False)
+    calls = model_call({"video-briefer": brief_output, "video-storyboarder": script_output})
+    service = VideoService(db, OWNER)
+    project = _project(db, character_ids=ids, mode="drama", story={"conflict": {"party_ids": ids, "stake": "主导权"}})
+
+    asyncio.run(service.run_script(project.id))
+    _read_after_engine_writes(db)
+
+    steps = _steps_of(db, _latest(db, project.id))
+    assert "剧情模式" in steps["brief"].prompt
+    assert '"story"' in steps["script"].prompt
+    assert [slug for slug, _ in calls] == ["video-briefer", "video-storyboarder"]
+    db.expire_all()
+    detail = service.to_detail(service.get_project(project.id))
+    assert detail.brief.mode == "drama"
+    assert detail.brief.story.shot_beats == ["b1", "b2"]
+    assert detail.drama_checkup.issues == []
+    assert detail.script_run.checkup.drama_issues == []
+
+
+def test_video_drama_checkup_uses_seed_when_briefer_omits_story(db, model_call):
+    first = VideoCharacter(
+        owner_id=OWNER, name="林小夏", persona="运营", outfit="西装", features="短发",
+        mime="image/png", size=32, rel_path=f"characters/{OWNER}/a.png",
+    )
+    second = VideoCharacter(
+        owner_id=OWNER, name="周航", persona="设计", outfit="衬衫", features="长发",
+        mime="image/png", size=32, rel_path=f"characters/{OWNER}/b.png",
+    )
+    db.add_all([first, second])
+    db.flush()
+    ids = [str(first.id), str(second.id)]
+    story = {
+        "logline": "两个同事争主导权，最后被迫合作",
+        "conflict": {"party_ids": ids, "stake": "主导权", "turn": "甲方改需求", "outcome": "合作"},
+        "beats": [
+            {"id": "b1", "title": "争方案", "turn": "互相否定", "outcome": "不欢而散", "party_ids": ids},
+            {"id": "b2", "title": "一起交付", "turn": "甲方提前验收", "outcome": "合作成功", "party_ids": ids},
+        ],
+    }
+    script_output = json.dumps({
+        "title": "谁说了算",
+        "narration": "林小夏：按我的方案来。周航：先听甲方的新需求。",
+        "tags": ["职场"],
+        "cover_prompt": "两个同事争方案",
+        "shots": [
+            {"image_prompt": "办公室两人争方案", "duration_s": 6,
+             "dialogue": "林小夏：按我的方案来。\n周航：先听甲方的新需求。",
+             "action": "林小夏与周航争方案", "beat_id": "b1"},
+            {"image_prompt": "两人一起改方案", "duration_s": 6,
+             "dialogue": "林小夏：一起改。\n周航：来得及。",
+             "action": "两人合作", "beat_id": "b2"},
+        ],
+    }, ensure_ascii=False)
+    model_call({"video-briefer": BRIEF_OUTPUT, "video-storyboarder": script_output})
+    service = VideoService(db, OWNER)
+    project = _project(db, character_ids=ids, mode="drama", story=story)
+
+    asyncio.run(service.run_script(project.id))
+    _read_after_engine_writes(db)
+    db.expire_all()
+    detail = service.to_detail(service.get_project(project.id))
+
+    assert detail.brief.mode == "drama"
+    assert detail.brief.story.logline == story["logline"]
+    assert detail.brief.story.shot_beats == ["b1", "b2"]
+    assert detail.script_run.checkup.drama_issues == []
+
+
+def test_video_drama_run_does_not_overwrite_mode_switched_mid_run(db, monkeypatch):
+    first = VideoCharacter(
+        owner_id=OWNER, name="林小夏", persona="运营", outfit="西装", features="短发",
+        mime="image/png", size=32, rel_path=f"characters/{OWNER}/a.png",
+    )
+    second = VideoCharacter(
+        owner_id=OWNER, name="周航", persona="设计", outfit="衬衫", features="长发",
+        mime="image/png", size=32, rel_path=f"characters/{OWNER}/b.png",
+    )
+    db.add_all([first, second])
+    db.flush()
+    ids = [str(first.id), str(second.id)]
+    service = VideoService(db, OWNER)
+    project = _project(db, character_ids=ids, mode="drama", story={
+        "logline": "两人争主导权后合作",
+        "conflict": {"party_ids": ids, "stake": "主导权", "turn": "甲方改需求", "outcome": "合作"},
+        "beats": [
+            {"id": "b1", "title": "争执", "outcome": "不欢而散", "party_ids": ids},
+            {"id": "b2", "title": "合作", "outcome": "交付", "party_ids": ids},
+        ],
+    })
+    service.save_shots(project.id, [{"scene": "原镜头", "image_prompt": "原画面"}])
+
+    async def fake_run_agent(db, owner_id, agent_slug, user_prompt, **kwargs):
+        if agent_slug == "video-briefer":
+            return BRIEF_OUTPUT
+        row = db.get(VideoProject, project.id)
+        brief = dict(row.brief)
+        brief["mode"] = "standard"
+        brief["story"] = None
+        row.brief = brief
+        db.flush()
+        return SCRIPT_OUTPUT
+
+    monkeypatch.setattr(workflow_exec, "run_agent", fake_run_agent)
+    asyncio.run(service.run_script(project.id, expected_mode="drama"))
+    _read_after_engine_writes(db)
+
+    run = _latest(db, project.id)
+    assert run.status == RUN_FAILED and "内容模式已切换" in run.error_msg
+    db.expire_all()
+    detail = service.to_detail(service.get_project(project.id))
+    assert detail.brief.mode == "standard"
+    assert detail.brief.story is None
+    assert [shot.scene for shot in detail.shots] == ["原镜头"]
+
+
+def test_video_drama_mode_rejects_incomplete_story_without_overwriting(db, model_call):
+    invalid_brief = json.dumps({
+        "hook_type": "冲突",
+        "hook": "谁说了算",
+        "audience": "职场观众",
+        "goal": "转发",
+        "structure": ["争执", "合作"],
+        "duration_s": 12,
+        "risk_notes": "",
+        "mode": "drama",
+        "story": {
+            "conflict": {"party_ids": ["1"], "stake": "主导权"},
+            "beats": [{"id": "b1", "title": "争执", "outcome": "合作"}],
+        },
+    }, ensure_ascii=False)
+    calls = model_call({"video-briefer": invalid_brief, "video-storyboarder": SCRIPT_OUTPUT})
+    service = VideoService(db, OWNER)
+    project = _project(db, mode="drama", story={"logline": "原始种子"})
+    original_brief = dict(project.brief)
+    assert project.brief["mode"] == "drama"
+
+    asyncio.run(service.run_script(project.id))
+    _read_after_engine_writes(db)
+
+    run = _latest(db, project.id)
+    assert [slug for slug, _ in calls] == ["video-briefer", "video-storyboarder"]
+    assert run.status == RUN_FAILED and "两个不同" in run.error_msg
+    db.expire_all()
+    assert service.get_project(project.id).brief == original_brief
+    assert service.shots_of(project.id) == []
 
 
 def test_video_script_prompt_only_says_what_was_filled_in(db, model_call):

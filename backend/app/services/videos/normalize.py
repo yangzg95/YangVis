@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from app.services.videos.dialogue import strip_speaker_labels
+from app.services.videos.dialogue import parse_dialogue_turns, strip_speaker_labels
 
 # 一镜最多这么多条：模型给超了是它没数过镜数，留着后面的镜头既挤掉前面的排序，
 # 又让用户以为分镜就是这么多。
@@ -152,6 +152,7 @@ def _shot_from_item(item: Any) -> Optional[Dict[str, Any]]:
         "image_prompt": image_prompt,
         "video_prompt": text_of(item.get("video_prompt"), 1024),
         "gen_mode": text_of(item.get("gen_mode"), 24),
+        "beat_id": normalize_beat_id(item.get("beat_id")),
     }
 
 
@@ -199,3 +200,246 @@ def checkup_from_model(raw_script: Any, target_s: Optional[int]) -> Dict[str, An
         "adjusted": adjusted,
         "dropped_shots": dropped,
     }
+
+
+def normalize_beat_id(value: Any) -> str:
+    return text_of(value, 32)
+
+
+def _story_id_list(value: Any, allowed: Optional[set[str]], limit: int = 10) -> List[str]:
+    raw = value if isinstance(value, (list, tuple)) else []
+    result: List[str] = []
+    for item in raw:
+        text = str(item or "").strip()
+        if not text or text in result:
+            continue
+        if allowed is not None and text not in allowed:
+            continue
+        result.append(text)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _story_seconds(value: Any) -> int:
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        seconds = 5
+    return max(4, min(60, seconds))
+
+
+def normalize_story(
+    raw: Any,
+    character_ids: Optional[Sequence[str]] = None,
+    shot_count: Optional[int] = None,
+) -> Dict[str, Any]:
+    """把剧情 JSON 收成可落库的形状；角色引用以项目角色组为准。"""
+    if not isinstance(raw, dict):
+        return {}
+    allowed = {str(item) for item in (character_ids or [])}
+    conflict_raw = raw.get("conflict") if isinstance(raw.get("conflict"), dict) else {}
+    conflict = {
+        "party_ids": _story_id_list(conflict_raw.get("party_ids"), allowed),
+        "stake": text_of(conflict_raw.get("stake"), 256),
+        "turn": text_of(conflict_raw.get("turn"), 256),
+        "outcome": text_of(conflict_raw.get("outcome"), 256),
+    }
+
+    goals: List[Dict[str, str]] = []
+    seen_goal_ids: set[str] = set()
+    for item in list(raw.get("cast_goals") or [])[:10]:
+        if not isinstance(item, dict):
+            continue
+        character_id = str(item.get("character_id") or "").strip()
+        if not character_id or character_id in seen_goal_ids:
+            continue
+        if allowed and character_id not in allowed:
+            continue
+        seen_goal_ids.add(character_id)
+        goals.append({
+            "character_id": character_id,
+            "want": text_of(item.get("want"), 256),
+            "obstacle": text_of(item.get("obstacle"), 256),
+        })
+
+    beats: List[Dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for index, item in enumerate(list(raw.get("beats") or [])[:6], start=1):
+        if not isinstance(item, dict):
+            continue
+        beat_id = normalize_beat_id(item.get("id")) or f"b{index}"
+        if beat_id in used_ids:
+            suffix = index
+            while f"b{suffix}" in used_ids:
+                suffix += 1
+            beat_id = f"b{suffix}"
+        used_ids.add(beat_id)
+        beats.append({
+            "id": beat_id,
+            "title": text_of(item.get("title"), 64),
+            "goal": text_of(item.get("goal"), 256),
+            "turn": text_of(item.get("turn"), 256),
+            "outcome": text_of(item.get("outcome"), 256),
+            "party_ids": _story_id_list(item.get("party_ids"), allowed),
+            "duration_s": _story_seconds(item.get("duration_s")),
+        })
+
+    beat_ids = {beat["id"] for beat in beats}
+    shot_beats: List[str] = []
+    for item in list(raw.get("shot_beats") or [])[:60]:
+        beat_id = normalize_beat_id(item)
+        shot_beats.append(beat_id if beat_id in beat_ids else "")
+    if shot_count is not None:
+        shot_count = max(0, min(60, int(shot_count)))
+        shot_beats = shot_beats[:shot_count]
+        shot_beats.extend([""] * (shot_count - len(shot_beats)))
+
+    return {
+        "logline": text_of(raw.get("logline"), 512),
+        "relationships": [
+            text_of(item, 256) for item in list(raw.get("relationships") or [])[:8]
+            if text_of(item, 256)
+        ],
+        "conflict": conflict,
+        "cast_goals": goals,
+        "beats": beats,
+        "shot_beats": shot_beats,
+    }
+
+
+def normalize_brief(
+    raw: Any,
+    character_ids: Optional[Sequence[str]] = None,
+    shot_count: Optional[int] = None,
+) -> Dict[str, Any]:
+    """创作卡兼容入口：普通模式丢弃剧情字段，剧情模式补齐合法空壳。"""
+    data = dict(raw or {}) if isinstance(raw, dict) else {}
+    mode = "drama" if data.get("mode") == "drama" else "standard"
+    data["mode"] = mode
+    data["story"] = (
+        normalize_story(data.get("story"), character_ids, shot_count)
+        if mode == "drama"
+        else None
+    )
+    return data
+
+
+def drama_story_error(
+    brief: Mapping[str, Any], character_ids: Optional[Sequence[str]] = None
+) -> Optional[str]:
+    """剧情模式生成时的硬门槛；普通模式与存量项目永远返回 None。"""
+    if (brief or {}).get("mode") != "drama":
+        return None
+    story = normalize_story((brief or {}).get("story"), character_ids)
+    parties = story.get("conflict", {}).get("party_ids") or []
+    if len(parties) < 2:
+        return "剧情模式需要两个不同的冲突角色，请先选好出场角色并指定冲突双方"
+    if len(story.get("beats") or []) < 2:
+        return "剧情模式至少需要两个剧情节拍，请补充目标与转折后重试"
+    return None
+
+
+def drama_checkup(
+    brief: Mapping[str, Any],
+    shots: Sequence[Mapping[str, Any]],
+    character_ids: Optional[Sequence[str]] = None,
+    character_names: Optional[Mapping[str, str]] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """当前项目的剧情体检：只告警，不替用户改故事。"""
+    if (brief or {}).get("mode") != "drama":
+        return {"issues": []}
+    ids = [str(item) for item in (character_ids or [])]
+    story = normalize_story((brief or {}).get("story"), ids, len(shots))
+    names = {
+        str(key): str(value or "").strip()
+        for key, value in (character_names or {}).items()
+        if str(value or "").strip()
+    }
+    named_speakers = {name: character_id for character_id, name in names.items()}
+    conflict_ids = set(story.get("conflict", {}).get("party_ids") or [])
+    issues: List[Dict[str, Any]] = []
+
+    if len(conflict_ids) < 2:
+        issues.append({
+            "code": "no_conflict_parties",
+            "message": "剧情模式还没有两个有效的冲突角色",
+        })
+
+    mapped_beats: set[str] = set()
+    opponent_scene = False
+    all_speaker_ids: set[str] = set()
+    previous_conflict_ids: set[str] = set()
+    previous_beat_id = ""
+    for index, shot in enumerate(shots, start=1):
+        beat_id = ""
+        if index <= len(story.get("shot_beats") or []):
+            beat_id = story["shot_beats"][index - 1]
+        if not beat_id:
+            beat_id = normalize_beat_id(shot.get("beat_id"))
+        if beat_id:
+            mapped_beats.add(beat_id)
+        else:
+            issues.append({
+                "code": "unmapped_shot",
+                "message": f"第 {index} 镜还没有归属剧情节拍",
+                "shot": index,
+            })
+
+        turns = parse_dialogue_turns(str(shot.get("dialogue") or ""), named_speakers)
+        speaker_ids = {
+            named_speakers[turn.speaker]
+            for turn in turns
+            if turn.speaker in named_speakers
+        }
+        all_speaker_ids.update(speaker_ids)
+        action_text = str(shot.get("action") or "")
+        for character_id in conflict_ids:
+            name = names.get(character_id)
+            if name and name in action_text:
+                speaker_ids.add(character_id)
+        current_conflict_ids = speaker_ids & conflict_ids
+        if len(current_conflict_ids) >= 2 or (
+            beat_id
+            and beat_id == previous_beat_id
+            and len(current_conflict_ids | previous_conflict_ids) >= 2
+        ):
+            opponent_scene = True
+        previous_conflict_ids = current_conflict_ids
+        previous_beat_id = beat_id
+
+    if len(conflict_ids) >= 2 and not opponent_scene:
+        issues.append({
+            "code": "no_opponent_scene",
+            "message": "冲突双方没有在同一镜里行动或对白交锋，当前更像单人独白",
+        })
+    if all_speaker_ids and len(all_speaker_ids) == 1:
+        issues.append({
+            "code": "single_party_dialogue",
+            "message": "所有台词都由同一名角色说出，缺少对白交锋",
+        })
+
+    beats = story.get("beats") or []
+    for beat in beats:
+        beat_id = str(beat.get("id") or "")
+        if beat_id not in mapped_beats:
+            issues.append({
+                "code": "unmapped_beat",
+                "message": f"节拍「{beat.get('title') or beat_id}」还没有对应镜头",
+                "beat_id": beat_id,
+            })
+        elif not str(beat.get("outcome") or "").strip():
+            issues.append({
+                "code": "no_progression",
+                "message": f"节拍「{beat.get('title') or beat_id}」没有结果，剧情没有推进",
+                "beat_id": beat_id,
+            })
+    if beats and not any(
+        str(beat.get("turn") or "").strip() or str(beat.get("outcome") or "").strip()
+        for beat in beats
+    ):
+        issues.append({
+            "code": "no_turn",
+            "message": "整条片子没有转折或结果，只是把事件顺序罗列了一遍",
+        })
+    return {"issues": issues}

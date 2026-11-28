@@ -32,8 +32,44 @@ export type MediaJobStatus =
 /** 脚本阶段的状态，由认领本项目的运行翻译出来；uploaded 只出现在存量数据上。 */
 export type VideoProjectStatus = 'uploaded' | 'analyzing' | 'ready' | 'error'
 
+export type VideoMode = 'standard' | 'drama'
+
+export interface VideoStoryConflict {
+  party_ids: string[]
+  stake: string
+  turn: string
+  outcome: string
+}
+
+export interface VideoCastGoal {
+  character_id: string
+  want: string
+  obstacle: string
+}
+
+export interface VideoStoryBeat {
+  id: string
+  title: string
+  goal: string
+  turn: string
+  outcome: string
+  party_ids: string[]
+  duration_s: number
+}
+
+export interface VideoStory {
+  logline: string
+  relationships: string[]
+  conflict: VideoStoryConflict
+  cast_goals: VideoCastGoal[]
+  beats: VideoStoryBeat[]
+  /** 与镜头顺序一一对应；空串表示这一镜还没挂到剧情节拍。 */
+  shot_beats: string[]
+}
+
 /** 创作卡：脚本流程第一步的产物，也就是「这条片子凭什么让人看完」。 */
 export interface VideoBrief {
+  mode: VideoMode
   hook_type: string
   hook: string
   audience: string
@@ -43,6 +79,7 @@ export interface VideoBrief {
   /** 策划师给这条片子定的时长，5-60 秒。 */
   duration_s: number
   risk_notes: string
+  story: VideoStory | null
 }
 
 /** 全片风格约束：逐镜提示词都要贴它，改一处比改十几镜更能保持统一。 */
@@ -156,12 +193,24 @@ export interface VideoDurationAdjustment {
 }
 
 /** 脚本生成后的确定性体检：不阻断，只把清洗层替模型做的决定摆出来。 */
+export interface VideoDramaIssue {
+  code: string
+  message: string
+  shot: number | null
+  beat_id: string | null
+}
+
+export interface VideoDramaCheckup {
+  issues: VideoDramaIssue[]
+}
+
 export interface VideoScriptCheckup {
   target_s: number | null
   total_s: number
   delta_s: number | null
   adjusted: VideoDurationAdjustment[]
   dropped_shots: number
+  drama_issues: VideoDramaIssue[]
 }
 
 /** 最近一次脚本生成。两步串行，AI 网关按调用分行记日志，这里给整条的分解。 */
@@ -251,6 +300,8 @@ export interface VideoProjectDetail extends VideoProjectItem {
   shots: VideoShot[]
   /** 最近一次脚本生成的现场；运行记录被留存清理删掉后为 null。 */
   script_run: VideoScriptRun | null
+  /** 当前创作卡、角色与分镜实时算出的剧情体检；普通模式为空。 */
+  drama_checkup: VideoDramaCheckup
 }
 
 export interface VideoProjectCreate {
@@ -264,6 +315,9 @@ export interface VideoProjectCreate {
   params?: VideoParams
   /** 出场角色：建档时就选好，脚本生成会带上角色档案，渲染会注入形象图。 */
   character_ids?: string[]
+  mode?: VideoMode
+  /** 剧情模式的种子；节拍与角色目标可由模型继续补全。 */
+  story?: VideoStory
 }
 
 /** 整包保存：给了才改，undefined 保持原样。镜头走 saveShots，不塞在这里。 */
@@ -330,11 +384,11 @@ export const videosApi = {
       skipErrorToast: true,
     }),
   /** 整批保存镜头，返回 Detail：新镜的 id 与重算过的时间轴都在服务端。 */
-  saveShots: (id: number, shots: VideoShotInput[]) =>
+  saveShots: (id: number, shots: VideoShotInput[], shotBeats?: string[]) =>
     request<VideoProjectDetail>({
       url: `/office/videos/${id}/shots`,
       method: 'PUT',
-      data: { shots },
+      data: { shots, ...(shotBeats === undefined ? {} : { shot_beats: shotBeats }) },
       skipErrorToast: true,
     }),
   /** ``shotIds`` 为空表示项目里全部镜头。 */

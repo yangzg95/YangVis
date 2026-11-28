@@ -171,13 +171,17 @@ def create_project(
             style=payload.style.model_dump() if payload.style else None,
             params=payload.params.model_dump() if payload.params else None,
             character_ids=payload.character_ids,
+            mode=payload.mode,
+            story=payload.story.model_dump() if payload.story else None,
         )
     except ValueError as exc:
         # MediaJobError 也在这一档：它是 ValueError 的子类，媒体门槛的拒绝与
         # 参数校验的拒绝在界面上是同一种东西。
         return APIResponse(code=-1, message=str(exc))
 
-    background.add_task(_script_task, service.owner_id, project.id)
+    background.add_task(
+        _script_task, service.owner_id, project.id, (project.brief or {}).get("mode")
+    )
     return APIResponse(data=service.to_item(project), message="已开始生成脚本")
 
 
@@ -269,7 +273,9 @@ def regenerate_script(
         raise _not_found(exc) from exc
     except ValueError as exc:
         return APIResponse(code=-1, message=str(exc))
-    background.add_task(_script_task, service.owner_id, project.id)
+    background.add_task(
+        _script_task, service.owner_id, project.id, (project.brief or {}).get("mode")
+    )
     return APIResponse(data=service.to_item(project), message="已开始生成脚本")
 
 
@@ -286,7 +292,9 @@ def save_shots(
     """
     try:
         project = service.save_shots(
-            project_id, [shot.model_dump() for shot in payload.shots]
+            project_id,
+            [shot.model_dump() for shot in payload.shots],
+            shot_beats=payload.shot_beats,
         )
     except LookupError as exc:
         raise _not_found(exc) from exc
@@ -469,7 +477,9 @@ async def _compose_task(owner_id: int, job_id: int) -> None:
             )
 
 
-async def _script_task(owner_id: int, project_id: int) -> None:
+async def _script_task(
+    owner_id: int, project_id: int, expected_mode: str | None = None
+) -> None:
     """跑完发起时建好的那条脚本运行。
 
     函数体内延迟导入 ``SessionLocal``：测试会 monkeypatch 它，模块顶层 import
@@ -480,6 +490,6 @@ async def _script_task(owner_id: int, project_id: int) -> None:
     with SessionLocal() as db:
         service = VideoService(db, owner_id)
         try:
-            await service.run_script(project_id)
+            await service.run_script(project_id, expected_mode=expected_mode)
         except Exception:  # noqa: BLE001 - run_script 内部已带堆栈记录
             logger.exception("video script task crashed: owner=%s project=%s", owner_id, project_id)

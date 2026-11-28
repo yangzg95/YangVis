@@ -208,6 +208,13 @@
           </a-radio-group>
           <div class="hint">平台只影响策划师对节奏与时长的偏好，不写死任何平台规则。</div>
         </a-form-item>
+        <a-form-item label="内容模式">
+          <a-radio-group v-model:value="createModal.mode" button-style="solid" size="small" @change="onModeChange">
+            <a-radio-button value="standard">单线表达</a-radio-button>
+            <a-radio-button value="drama">剧情对手戏</a-radio-button>
+          </a-radio-group>
+          <div class="hint">剧情模式会围绕人物目标、冲突、转折与结果生成多轮对白，并在分镜里标出所属节拍。</div>
+        </a-form-item>
         <a-form-item label="成片目标时长（可选）">
           <a-input-number
             v-model:value="createModal.durationS"
@@ -255,6 +262,56 @@
             placeholder="例如：前 3 秒给结论，别出现公司名，结尾带一句行动号召"
           />
         </a-form-item>
+        <template v-if="createModal.mode === 'drama' && createModal.story">
+          <a-form-item label="一句话故事" required>
+            <a-textarea
+              v-model:value="createModal.story.logline"
+              :rows="2"
+              :maxlength="512"
+              placeholder="例如：两个同事争项目主导权，甲方临时改需求逼他们合作"
+            />
+          </a-form-item>
+          <a-form-item label="冲突双方" required>
+            <a-select
+              v-model:value="createModal.story.conflict.party_ids"
+              mode="multiple"
+              :max-tag-count="4"
+              :options="conflictPartyOptions"
+              placeholder="从上方已选角色中挑至少两个"
+              option-filter-prop="label"
+              show-search
+              allow-clear
+            />
+            <div class="hint">必须有至少两个不同角色，剧情才会出现真正的对手戏。</div>
+          </a-form-item>
+          <a-row :gutter="12">
+            <a-col :span="12">
+              <a-form-item label="冲突筹码">
+                <a-input
+                  v-model:value="createModal.story.conflict.stake"
+                  :maxlength="256"
+                  placeholder="例如：项目主导权"
+                />
+              </a-form-item>
+            </a-col>
+            <a-col :span="12">
+              <a-form-item label="关键转折">
+                <a-input
+                  v-model:value="createModal.story.conflict.turn"
+                  :maxlength="256"
+                  placeholder="例如：甲方突然改需求"
+                />
+              </a-form-item>
+            </a-col>
+          </a-row>
+          <a-form-item label="结局方向">
+            <a-input
+              v-model:value="createModal.story.conflict.outcome"
+              :maxlength="256"
+              placeholder="例如：两人放下分歧，一起交付"
+            />
+          </a-form-item>
+        </template>
       </a-form>
     </a-modal>
 
@@ -279,9 +336,11 @@ import {
   settingsApi,
   videosApi,
   type Character,
+  type VideoMode,
   type VideoPlatform,
   type VideoProjectItem,
   type VideoProjectStatus,
+  type VideoStory,
   type WorkflowRunSubject,
 } from '@/api'
 import WorkflowRunsDrawer from '@/components/WorkflowRunsDrawer.vue'
@@ -357,6 +416,8 @@ const createModal = reactive<{
   durationS: number | null
   requirement: string
   characterIds: string[]
+  mode: VideoMode
+  story: VideoStory | null
 }>({
   open: false,
   submitting: false,
@@ -366,6 +427,8 @@ const createModal = reactive<{
   durationS: null,
   requirement: '',
   characterIds: [],
+  mode: 'standard',
+  story: null,
 })
 
 // 人物库清单只在打开新建弹窗时取一次：角色是低频变动数据，不值得跟列表轮询。
@@ -377,15 +440,38 @@ const characterOptions = computed(() =>
     character: item,
   })),
 )
+const conflictPartyOptions = computed(() =>
+  characterOptions.value.filter((item) => createModal.characterIds.includes(item.value)),
+)
+
+function emptyStory(): VideoStory {
+  return {
+    logline: '',
+    relationships: [],
+    conflict: { party_ids: [], stake: '', turn: '', outcome: '' },
+    cast_goals: [],
+    beats: [],
+    shot_beats: [],
+  }
+}
+
+function onModeChange() {
+  if (createModal.mode === 'drama' && !createModal.story) createModal.story = emptyStory()
+}
 
 function onCastChange(ids: string[]) {
   // 多选组件自身不卡上限：在变更处截断并提示，比静默选不上更好解释。
   if (ids.length > MAX_CHARACTERS_PER_PROJECT) {
     message.warning(`一条片子最多选 ${MAX_CHARACTERS_PER_PROJECT} 个出场角色`)
     createModal.characterIds = ids.slice(0, MAX_CHARACTERS_PER_PROJECT)
-    return
+  } else {
+    createModal.characterIds = ids
   }
-  createModal.characterIds = ids
+  if (createModal.story) {
+    createModal.story.conflict.party_ids = createModal.story.conflict.party_ids.filter((id) =>
+      createModal.characterIds.includes(id),
+    )
+  }
 }
 
 async function loadCharacters() {
@@ -407,6 +493,8 @@ function openCreate() {
   createModal.durationS = null
   createModal.requirement = ''
   createModal.characterIds = []
+  createModal.mode = 'standard'
+  createModal.story = null
   void loadCharacters()
 }
 
@@ -507,6 +595,16 @@ async function onCreate() {
     message.warning('请先写一句想法')
     return
   }
+  if (createModal.mode === 'drama') {
+    if (!createModal.story?.logline.trim()) {
+      message.warning('剧情模式先写一句故事主线')
+      return
+    }
+    if (createModal.story.conflict.party_ids.length < 2) {
+      message.warning('剧情模式至少选两个冲突角色')
+      return
+    }
+  }
   createModal.submitting = true
   try {
     await videosApi.create({
@@ -516,6 +614,8 @@ async function onCreate() {
       duration_s: createModal.durationS ?? undefined,
       requirement: createModal.requirement.trim() || undefined,
       character_ids: createModal.characterIds,
+      mode: createModal.mode,
+      story: createModal.mode === 'drama' ? createModal.story ?? undefined : undefined,
     })
     createModal.open = false
     message.success('已开始生成脚本，稍后在工作台里逐镜调整')

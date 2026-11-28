@@ -628,7 +628,8 @@ BUILTIN_AGENTS: tuple[BuiltinAgent, ...] = (
             "要求：\n"
             "1. 以 JSON 对象输出，且只输出这个 JSON，不要输出任何其他文字。格式：\n"
             '{"hook_type": "悬念", "hook": "…", "audience": "…", "goal": "…",'
-            ' "structure": ["3秒钩子", "…", "…"], "duration_s": 15, "risk_notes": "…"}\n'
+            ' "structure": ["3秒钩子", "…", "…"], "duration_s": 15, "risk_notes": "…",'
+            ' "mode": "standard", "story": null}\n'
             "2. hook_type 只能是 悬念 / 冲突 / 反差 / 利益 / 身份 / 数字 之一，选一个"
             "最贴这条内容的，别凑：\n"
             "   悬念=先给结果的一半（「我把三个平台都试了一遍，最后只留了……」）；\n"
@@ -650,7 +651,13 @@ BUILTIN_AGENTS: tuple[BuiltinAgent, ...] = (
             "定一个 20 秒却只够讲一件事的选题——那会让分镜师为了凑时长硬编内容。\n"
             "7. risk_notes 写这条选题在内容审核上的风险（真人姓名、品牌、医疗或收益承诺"
             "这类会被生成侧直接拒掉的表达），没有就留空字符串。\n"
-            "8. 全部使用简体中文。"
+            "8. 全部使用简体中文。\n"
+            "9. 如果输入里明确写了「剧情模式」，mode 必须填 drama，并输出完整 story："
+            "logline 一句话故事；relationships 写人物关系；conflict 写 party_ids、stake、turn、outcome；"
+            "cast_goals 给每个冲突角色写 want 与 obstacle；beats 给 2-6 个节拍，每拍包含"
+            " id、title、goal、turn、outcome、party_ids、duration_s。剧情必须围绕「目标—阻碍—行动—"
+            "转折—结果」推进，至少两个角色之间有真实对立或合作冲突，不能只是单人旁白或"
+            "多人轮流说话。普通模式 mode 填 standard，story 填 null。"
         ),
         use_knowledge=False,
         use_ops=False,
@@ -669,7 +676,7 @@ BUILTIN_AGENTS: tuple[BuiltinAgent, ...] = (
             "1. 以 JSON 对象输出，且只输出这个 JSON，不要输出任何其他文字。格式：\n"
             '{"title": "…", "narration": "…", "tags": ["…"], "cover_prompt": "…",'
             ' "shots": [{"idx": 1, "duration_s": 5, "scene": "…", "scene_key": "…",'
-            ' "camera": "…",'
+            ' "camera": "…", "beat_id": "b1",'
             ' "action": "…", "dialogue": "…", "on_screen_text": "…",'
             ' "image_prompt": "…", "video_prompt": "…", "gen_mode": "first_frame"}]}\n'
             "2. title 是发布用的作品标题（不超过 20 字，口语、带钩子，不是工作名）；"
@@ -752,7 +759,12 @@ BUILTIN_AGENTS: tuple[BuiltinAgent, ...] = (
             "的字符串——渲染端靠它决定要不要把上一镜的尾帧接成这一镜的首帧，一字之差就接不上；"
             "场景真的换了就给新标识，不要为了衔接而复用。动笔前先在内部列一份本片的 scene_key 清单，"
             "之后每镜的 scene_key 必须从清单里原样复制，不要重新手打——同义改写、多个空格都会让"
-            "尾帧衔接静默失效。"
+            "尾帧衔接静默失效。\n"
+            "16. 如果创作卡是剧情模式（含 story.beats），每镜必须填 beat_id，且只能填"
+            "创作卡里已有的节拍 id；同一节拍可以切多镜。冲突节拍必须让冲突双方在同一镜"
+            "或相邻镜里真实行动、对白交锋，不能把两人拆成各说各的。每镜的 action 要写出"
+            "谁对谁做了什么，dialogue 用短句交锋；只让一方说话、另一方没有行动的对白不算"
+            "对手戏。普通模式没有节拍时 beat_id 留空字符串。"
         ),
         use_knowledge=False,
         use_ops=False,

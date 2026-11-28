@@ -73,6 +73,10 @@ from app.services.videos.normalize import (
     MAX_SHOTS_FROM_MODEL,
     SHOT_MAX_S,
     checkup_from_model,
+    drama_checkup,
+    drama_story_error,
+    normalize_brief,
+    normalize_story,
     shots_from_model,
     text_of,
 )
@@ -347,6 +351,29 @@ def test_create_project_requires_an_idea(db):
         )
 
 
+def test_create_project_drama_mode_keeps_seed_and_cast(db):
+    first = _character(db, "林小夏")
+    second = _character(db, "周航")
+    project = _service(db).create_project(
+        title="对手戏",
+        platform="douyin",
+        idea="两个同事争项目主导权",
+        duration_s=20,
+        requirement=None,
+        style=None,
+        params=None,
+        character_ids=[str(first.id), str(second.id), "404"],
+        mode="drama",
+        story={"conflict": {"party_ids": [str(first.id), str(second.id)], "stake": "主导权"}},
+        start_run=False,
+    )
+
+    assert project.brief["mode"] == "drama"
+    assert project.brief["duration_s"] == 20
+    assert project.brief["story"]["conflict"]["party_ids"] == [str(first.id), str(second.id)]
+    assert project.character_ids == [str(first.id), str(second.id)]
+
+
 def test_update_project_keeps_untouched_fields(db):
     project = _project(db, requirement="别出现真人 logo")
     service = _service(db)
@@ -595,6 +622,160 @@ def test_checkup_handles_non_list_shots():
     assert report["delta_s"] == -15
 
 
+def test_normalize_story_filters_cast_and_aligns_shot_beats():
+    story = normalize_story(
+        {
+            "logline": "x" * 600,
+            "relationships": ["同事", " ", "旧识"],
+            "conflict": {"party_ids": ["1", "2", "404"], "stake": "主导权"},
+            "cast_goals": [
+                {"character_id": "1", "want": "证明自己", "obstacle": "被抢功"},
+                {"character_id": "404", "want": "不该出现"},
+            ],
+            "beats": [
+                {"id": "b1", "title": "方案被否", "party_ids": ["1", "2"], "duration_s": 99},
+                {"id": "b1", "title": "重复 id 会被重排", "party_ids": ["2"]},
+            ],
+            "shot_beats": ["b1", "missing", "b2", "b1"],
+        },
+        character_ids=["1", "2"],
+        shot_count=3,
+    )
+
+    assert len(story["logline"]) == 512
+    assert story["relationships"] == ["同事", "旧识"]
+    assert story["conflict"]["party_ids"] == ["1", "2"]
+    assert [goal["character_id"] for goal in story["cast_goals"]] == ["1"]
+    assert [beat["id"] for beat in story["beats"]] == ["b1", "b2"]
+    assert story["beats"][0]["duration_s"] == 60
+    assert story["shot_beats"] == ["b1", "", "b2"]
+
+
+def test_normalize_story_preserves_blank_beat_positions():
+    story = normalize_story(
+        {
+            "beats": [{"id": "b1"}, {"id": "b2"}],
+            "shot_beats": ["", "b2"],
+        },
+        character_ids=["1", "2"],
+        shot_count=2,
+    )
+
+    assert story["shot_beats"] == ["", "b2"]
+
+
+def test_normalize_story_repairs_colliding_beat_ids_uniquely():
+    story = normalize_story({"beats": [{"id": "b2"}, {"id": "b2"}, {"id": "b1"}]})
+
+    assert [beat["id"] for beat in story["beats"]] == ["b2", "b3", "b1"]
+
+
+def test_drama_story_error_only_applies_to_drama_mode():
+    standard = normalize_brief({"mode": "standard", "story": None})
+    drama = normalize_brief(
+        {"mode": "drama", "story": {"conflict": {"party_ids": ["1"]}, "beats": []}},
+        ["1", "2"],
+    )
+
+    assert drama_story_error(standard, ["1", "2"]) is None
+    assert "两个不同" in drama_story_error(drama, ["1", "2"])
+
+
+def test_drama_checkup_flags_missing_opponent_and_progression():
+    brief = normalize_brief(
+        {
+            "mode": "drama",
+            "story": {
+                "conflict": {"party_ids": ["1", "2"], "stake": "主导权"},
+                "beats": [
+                    {"id": "b1", "title": "各自准备", "outcome": ""},
+                    {"id": "b2", "title": "没有镜头", "outcome": "合作"},
+                ],
+                "shot_beats": ["b1", "b1"],
+            },
+        },
+        ["1", "2"],
+    )
+    shots = [
+        {"dialogue": "林小夏：我先做方案。", "action": "林小夏打开电脑"},
+        {"dialogue": "旁白：时间一点点过去。", "action": "空镜"},
+    ]
+
+    report = drama_checkup(
+        brief,
+        shots,
+        ["1", "2"],
+        {"1": "林小夏", "2": "周航"},
+    )
+    codes = {issue["code"] for issue in report["issues"]}
+
+    assert "no_opponent_scene" in codes
+    assert "single_party_dialogue" in codes
+    assert "no_progression" in codes
+    assert "unmapped_beat" in codes
+
+
+def test_drama_checkup_accepts_real_opponent_scene():
+    brief = normalize_brief(
+        {
+            "mode": "drama",
+            "story": {
+                "conflict": {"party_ids": ["1", "2"], "stake": "主导权"},
+                "beats": [
+                    {"id": "b1", "title": "争主导权", "turn": "甲方改需求", "outcome": "合作"},
+                    {"id": "b2", "title": "一起交付", "outcome": "成功"},
+                ],
+                "shot_beats": ["b1", "b2"],
+            },
+        },
+        ["1", "2"],
+    )
+    shots = [
+        {"dialogue": "林小夏：按我的方案来。\n周航：先听甲方的新需求。", "action": "两人争方案"},
+        {"dialogue": "林小夏：一起改。\n周航：来得及。", "action": "两人合作"},
+    ]
+
+    report = drama_checkup(
+        brief,
+        shots,
+        ["1", "2"],
+        {"1": "林小夏", "2": "周航"},
+    )
+
+    assert report == {"issues": []}
+
+
+def test_drama_checkup_accepts_opponent_scene_across_adjacent_shots():
+    brief = normalize_brief(
+        {
+            "mode": "drama",
+            "story": {
+                "conflict": {"party_ids": ["1", "2"], "stake": "主导权"},
+                "beats": [
+                    {"id": "b1", "title": "争主导权", "turn": "甲方改需求", "outcome": "结盟"},
+                    {"id": "b2", "title": "一起交付", "outcome": "成功"},
+                ],
+                "shot_beats": ["b1", "b1", "b2"],
+            },
+        },
+        ["1", "2"],
+    )
+    shots = [
+        {"dialogue": "林小夏：按我的方案来。", "action": "林小夏推开方案"},
+        {"dialogue": "周航：先听甲方的新需求。", "action": "周航把需求稿拍在桌上"},
+        {"dialogue": "林小夏：一起改。\n周航：来得及。", "action": "两人合作"},
+    ]
+
+    report = drama_checkup(
+        brief,
+        shots,
+        ["1", "2"],
+        {"1": "林小夏", "2": "周航"},
+    )
+
+    assert report == {"issues": []}
+
+
 # ---- 整批保存镜头 ------------------------------------------------------------
 
 
@@ -628,6 +809,112 @@ def test_save_shots_keeps_the_scene_key_and_detail_carries_it_back(db):
     assert [row.scene_key for row in rows] == ["办公室工位", "楼下街道"]
     detail = service.to_detail(service.get_project(project.id))
     assert [shot.scene_key for shot in detail.shots] == ["办公室工位", "楼下街道"]
+
+
+def test_save_shots_persists_drama_beat_mapping(db):
+    first = _character(db, "林小夏")
+    second = _character(db, "周航")
+    project = _project(db, character_ids=[str(first.id), str(second.id)])
+    service = _service(db)
+    service.update_project(
+        project.id,
+        brief={
+            "mode": "drama",
+            "duration_s": 15,
+            "story": {
+                "conflict": {"party_ids": [str(first.id), str(second.id)], "stake": "主导权"},
+                "beats": [
+                    {"id": "b1", "title": "争执", "outcome": "结盟"},
+                    {"id": "b2", "title": "合作", "outcome": "交付"},
+                ],
+            },
+        },
+    )
+    service.save_shots(
+        project.id,
+        [
+            _shot({"dialogue": "林小夏：听我的。\n周航：先分工。"}),
+            _shot({"dialogue": "林小夏：一起做。\n周航：现在交付。"}),
+        ],
+        shot_beats=["b1", "b2"],
+    )
+
+    detail = service.to_detail(service.get_project(project.id))
+    assert detail.brief.mode == "drama"
+    assert detail.brief.story.shot_beats == ["b1", "b2"]
+    assert detail.drama_checkup.issues == []
+
+    service.save_shots(
+        project.id,
+        [_shot({"scene": "争执"}), _shot({"scene": "合作"})],
+        shot_beats=["", "b2"],
+    )
+    detail = service.to_detail(service.get_project(project.id))
+    assert detail.brief.story.shot_beats == ["", "b2"]
+
+
+def test_project_save_does_not_partially_update_beat_mapping(db):
+    project = _project(db, mode="drama", story={
+        "beats": [{"id": "b1", "title": "争执"}, {"id": "b2", "title": "合作"}],
+        "shot_beats": ["b1", "b2"],
+    })
+    service = _service(db)
+    service.save_shots(project.id, [_shot({}), _shot({})], shot_beats=["b1", "b2"])
+
+    service.update_project(project.id, brief={
+        "mode": "drama",
+        "story": {
+            "beats": [{"id": "b1", "title": "争执"}, {"id": "b2", "title": "合作"}],
+            "shot_beats": ["", "b2"],
+        },
+    })
+
+    detail = service.to_detail(service.get_project(project.id))
+    assert detail.brief.story.shot_beats == ["b1", "b2"]
+
+
+def test_save_shots_rejects_mismatched_beat_mapping(db):
+    project = _project(db)
+    with pytest.raises(ValueError, match="节拍映射数量"):
+        _service(db).save_shots(project.id, [_shot({})], shot_beats=[])
+
+
+def test_save_shots_reorders_beat_mapping_with_shots(db):
+    first = _character(db, "林小夏")
+    second = _character(db, "周航")
+    project = _project(db, character_ids=[str(first.id), str(second.id)])
+    service = _service(db)
+    service.update_project(
+        project.id,
+        brief={
+            "mode": "drama",
+            "story": {
+                "conflict": {"party_ids": [str(first.id), str(second.id)]},
+                "beats": [
+                    {"id": "b1", "title": "争执", "outcome": "结盟"},
+                    {"id": "b2", "title": "合作", "outcome": "交付"},
+                ],
+            },
+        },
+    )
+    service.save_shots(
+        project.id,
+        [_shot({"scene": "争执"}), _shot({"scene": "合作"})],
+        shot_beats=["b1", "b2"],
+    )
+    saved = service.shots_of(project.id)
+    service.save_shots(
+        project.id,
+        [
+            _shot({"id": saved[1].id, "scene": "合作"}),
+            _shot({"id": saved[0].id, "scene": "争执"}),
+        ],
+        shot_beats=["b2", "b1"],
+    )
+
+    detail = service.to_detail(service.get_project(project.id))
+    assert [shot.scene for shot in detail.shots] == ["合作", "争执"]
+    assert detail.brief.story.shot_beats == ["b2", "b1"]
 
 
 def test_save_shots_clamps_prompts_to_the_ark_limit(db):
