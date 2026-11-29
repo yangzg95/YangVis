@@ -371,7 +371,9 @@ def test_runner_composes_registers_and_succeeds(db, media_dir, monkeypatch):
 
     seen: list[dict] = []
 
-    async def fake_compose(actual_sources, out_path: Path, voiceover=None, *, progress=None):
+    async def fake_compose(
+        actual_sources, out_path: Path, voiceover=None, *, progress=None, preserve_audio=False
+    ):
         # 合成器收到的顺序要与入队快照一致；产物写到调用方给的临时路径。
         assert [p.name for p in actual_sources] == [Path(rel).name for rel in sources]
         # 没开配音的既有链路：计划必须是 None，行为与配音功能上线前一致。
@@ -415,7 +417,9 @@ def test_runner_marks_failure_instead_of_raising(db, monkeypatch):
     _all_clips_ready(db, project.id)
     job = _service(db).compose_publish(project.id)
 
-    async def boom(sources, out_path, voiceover=None, *, progress=None):
+    async def boom(
+        sources, out_path, voiceover=None, *, progress=None, preserve_audio=False
+    ):
         await progress(ComposeProgress("reencode", 47, "正在统一重编码"))
         raise PublishComposeError("ffmpeg 合成失败：模拟故障")
 
@@ -650,6 +654,44 @@ def test_compose_copy_path_writes_output(tmp_path, monkeypatch, fake_ffmpeg, har
     asyncio.run(composer.compose([tmp_path / "a.mp4", tmp_path / "b.mp4"], out))
 
     assert out.is_file()
+
+
+def test_compose_preserve_audio_muxes_original_track_without_reencoding_video(
+    tmp_path, monkeypatch, fake_ffmpeg
+):
+    source = tmp_path / "swapped.mp4"
+    original = tmp_path / "original.mp4"
+    out = tmp_path / "final.mp4"
+    source.write_bytes(MP4)
+    original.write_bytes(MP4)
+    invoked: list[list[str]] = []
+
+    async def fake_probe(exe, path):
+        assert path == original
+        return 12.0
+
+    async def fake_run(args, **kwargs):
+        invoked.append(list(args))
+        Path(args[-1]).write_bytes(MP4)
+        return 0, ""
+
+    monkeypatch.setattr(composer, "probe_duration", fake_probe)
+    monkeypatch.setattr(composer, "_run_ffmpeg", fake_run)
+
+    asyncio.run(
+        composer.compose(
+            [source], out, preserve_audio=True, original_audio=original
+        )
+    )
+
+    assert out.is_file()
+    args = invoked[0]
+    assert args[args.index("-map") + 1 : args.index("-map") + 5] == [
+        "0:v:0", "-map", "1:a:0?", "-c:v"
+    ]
+    assert args[args.index("-c:v") + 1] == "copy"
+    assert args[args.index("-c:a") + 1] == "aac"
+    assert "-shortest" not in args and "-filter_complex" not in args
 
 
 def test_compose_falls_back_to_reencode_then_succeeds(

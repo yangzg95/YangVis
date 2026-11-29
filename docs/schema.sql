@@ -831,6 +831,7 @@ CREATE TABLE IF NOT EXISTS media_job (
   attempts        INT          NOT NULL DEFAULT 0 COMMENT '只数可重试的失败（限流/5xx/网络/下载超时）',
   submitted_at    DATETIME     NULL     COMMENT '是不是空 = 有没有提交给上游；这个区分不能用 remote_task_id 做（图片没有任务 id）',
   last_polled_at  DATETIME     NULL,
+  claim_until     DATETIME     NULL     COMMENT '媒体循环的数据库认领租约；进程崩溃后到期自动接管',
   finished_at     DATETIME     NULL,
   elapsed_ms      BIGINT       NULL,
   created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,

@@ -19,10 +19,10 @@
         <a-button size="small" @click="goToMaterials">
           <PictureOutlined /> 素材库
         </a-button>
-        <a-button size="small" :loading="generating" :disabled="projectLoading" @click="onRegenerate">
+        <a-button v-if="!isFaceSwap" size="small" :loading="generating" :disabled="projectLoading" @click="onRegenerate">
           <ReloadOutlined /> 重新生成脚本
         </a-button>
-        <a-tooltip :title="renderBlockHint">
+        <a-tooltip v-if="!isFaceSwap" :title="renderBlockHint">
           <span>
             <a-button
               size="small"
@@ -34,7 +34,7 @@
             </a-button>
           </span>
         </a-tooltip>
-        <a-tooltip :title="clipBlockHint">
+        <a-tooltip v-if="!isFaceSwap" :title="clipBlockHint">
           <span>
             <a-button
               size="small"
@@ -46,7 +46,7 @@
             </a-button>
           </span>
         </a-tooltip>
-        <a-dropdown trigger="click">
+        <a-dropdown v-if="!isFaceSwap" trigger="click">
           <a-button size="small" :disabled="!shots.length">
             <DownloadOutlined /> 导出字幕
           </a-button>
@@ -66,7 +66,7 @@
 
     <a-alert v-if="loadError" type="error" show-icon class="wb-alert" :message="loadError" />
     <a-alert
-      v-if="!loadError && !imageReady"
+      v-if="!isFaceSwap && !loadError && !imageReady"
       type="warning"
       show-icon
       class="wb-alert"
@@ -78,7 +78,7 @@
       </template>
     </a-alert>
     <a-alert
-      v-if="!loadError && !videoReady"
+      v-if="!isFaceSwap && !loadError && !videoReady"
       type="warning"
       show-icon
       class="wb-alert"
@@ -90,7 +90,42 @@
       </template>
     </a-alert>
 
-    <main class="wb-body">
+    <a-alert
+      v-if="isFaceSwap && (!faceSwapReady || !videoReferenceReady)"
+      type="warning"
+      show-icon
+      class="wb-alert"
+      :message="!faceSwapReady ? '尚未配置可用的换脸服务' : '尚未配置公网媒体地址'"
+      :description="!faceSwapReady ? '请到「模型与集成」配置用途为「换脸」的服务并通过测试；测试只检查健康端点，不产生换脸计费。' : '换脸服务需要公网可访问的原片与人物图地址，请配置 PUBLIC_MEDIA_BASE_URL。'"
+    >
+      <template #action><a-button size="small" type="primary" @click="goToSettings">去配置</a-button></template>
+    </a-alert>
+    <a-alert
+      v-if="isTemplateRemake"
+      type="info"
+      show-icon
+      class="wb-alert template-alert"
+      message="模板重制 · 近似重制，非逐帧换脸"
+    >
+      <template #description>
+        <div class="template-description">
+          <video v-if="templateUrl" :src="templateUrl" controls preload="metadata" muted playsinline />
+          <div>
+            <strong>{{ templateName || '参考模板视频' }}</strong>
+            <p>沿用模板的节奏、钩子与镜头组织，按本项目人物与要求重新演绎；不承诺动作逐帧一致。服务端先本地抽帧理解模板，分析文本再交给策划师；模板视频不会发送给视频生成模型。</p>
+          </div>
+        </div>
+      </template>
+    </a-alert>
+
+    <FaceSwapPanel
+      v-if="isFaceSwap && latestDetail"
+      :detail="latestDetail"
+      :characters="characters"
+      @updated="applyFaceSwapDetail"
+      @settings="goToSettings"
+    />
+    <main v-else class="wb-body">
       <!-- 分镜列表：顺序即成片顺序，时间轴由这个顺序累加出来 -->
       <aside class="wb-shots">
         <div class="pane-title">
@@ -214,7 +249,7 @@
                     <a-form-item label="生成方式">
                       <a-select
                         v-model:value="current.gen_mode"
-                        :options="GEN_MODE_OPTIONS"
+                        :options="genModeOptions"
                         style="width: 100%"
                         @change="markShotDirty"
                       />
@@ -1241,22 +1276,23 @@
     </main>
 
     <!-- 这一镜要引用的素材：库是账号级的，这里只挑 id，文件的上传与删除都在素材库页 -->
-    <MaterialPicker
+    <MaterialPicker v-if="!isFaceSwap"
       v-model:open="pickerOpen"
       :selected="current?.material_ids ?? []"
       :max="MAX_REFS_PER_SHOT"
+      :allowed-kind="isTemplateRemake ? 'image' : undefined"
       @confirm="onPickMaterials"
     />
 
     <!-- 项目角色组：同样只挑 id，角色的建档与形象图维护都在人物库页 -->
-    <CharacterPicker
+    <CharacterPicker v-if="!isFaceSwap"
       v-model:open="castPickerOpen"
       :selected="castIds"
       @confirm="onPickCharacters"
     />
 
     <!-- 渲染前那屏确认：这次发几条、账户里还有几个位子、有没有镜头缺提示词 -->
-    <a-modal
+    <a-modal v-if="!isFaceSwap"
       v-model:open="renderModal"
       title="渲染首帧"
       :ok-text="dirtyShots ? '保存并开始渲染' : '开始渲染'"
@@ -1329,7 +1365,7 @@
     </a-modal>
 
     <!-- 片段渲染前那屏确认：这次发几条、视频位子还剩几个、每一镜这一档能不能发 -->
-    <a-modal
+    <a-modal v-if="!isFaceSwap"
       v-model:open="clipModal"
       title="渲染片段"
       :ok-text="dirtyShots ? '保存并开始渲染' : '开始渲染'"
@@ -1468,7 +1504,9 @@ import {
   type PublishJob,
   type PublishJobStatus,
   type VideoBrief,
+  type VideoCreationMode,
   type VideoDramaCheckup,
+  type VideoFaceSwapInfo,
   type VideoGenMode,
   type VideoParams,
   type VideoPlatform,
@@ -1485,6 +1523,7 @@ import {
 } from '@/api'
 import MaterialPicker from '@/components/videos/MaterialPicker.vue'
 import CharacterPicker from '@/components/videos/CharacterPicker.vue'
+import FaceSwapPanel from '@/components/videos/FaceSwapPanel.vue'
 import { copyText } from '@/utils/clipboard'
 import { saveTextFile } from '@/utils/download'
 import { blobErrorMessage, errorText } from '@/utils/errors'
@@ -1558,6 +1597,17 @@ const projectId = ref(Number(route.params.id) || 0)
 
 const title = ref('')
 const platform = ref<VideoPlatform>('douyin')
+const creationMode = ref<VideoCreationMode>('idea')
+const templateMaterialId = ref<number | null>(null)
+const templateUrl = ref('')
+const templateName = ref('')
+const faceSwap = ref<VideoFaceSwapInfo | null>(null)
+const latestDetail = ref<VideoProjectDetail | null>(null)
+const isFaceSwap = computed(() => creationMode.value === 'face_swap')
+const isTemplateRemake = computed(() => creationMode.value === 'template_remake')
+const genModeOptions = computed(() => isTemplateRemake.value
+  ? GEN_MODE_OPTIONS.filter((item) => item.value === 'reference')
+  : GEN_MODE_OPTIONS)
 const state = ref<VideoProjectStatus | string>('analyzing')
 const idea = ref('')
 const requirement = ref('')
@@ -1625,6 +1675,7 @@ let loadSeq = 0
 let projectEpoch = 0
 const imageReady = ref(true)
 const videoReady = ref(true)
+const faceSwapReady = ref(true)
 /** 配音是可选能力：默认可用（不拦页面），只有开了配音开关才拿它做前置提示。 */
 const ttsReady = ref(true)
 /** 默认视频模型的名字：确认屏上按它提示分辨率档位，认不出型号时以上游报错为准。 */
@@ -1994,8 +2045,14 @@ function blankShot(): VideoShot {
 }
 
 function applyDetail(detail: VideoProjectDetail) {
+  latestDetail.value = detail
   title.value = detail.title
   platform.value = detail.platform
+  creationMode.value = detail.creation_mode || 'idea'
+  templateMaterialId.value = detail.template_material_id
+  templateUrl.value = detail.template_url
+  templateName.value = detail.template_name
+  faceSwap.value = detail.face_swap
   state.value = detail.status
   idea.value = detail.idea
   requirement.value = detail.requirement
@@ -2026,11 +2083,23 @@ function applyDetail(detail: VideoProjectDetail) {
   applyFocus()
 }
 
+function applyFaceSwapDetail(detail: VideoProjectDetail) {
+  applyDetail(detail)
+  // 试换、全片或合成都可能从静止态发起；更新详情后立即接上 5 秒轮询。
+  syncPolling()
+}
+
 function resetProjectState() {
   projectEpoch += 1
   loadSeq += 1
   title.value = ''
   platform.value = 'douyin'
+  creationMode.value = 'idea'
+  templateMaterialId.value = null
+  templateUrl.value = ''
+  templateName.value = ''
+  faceSwap.value = null
+  latestDetail.value = null
   state.value = 'analyzing'
   idea.value = ''
   requirement.value = ''
@@ -2113,15 +2182,21 @@ async function loadReadiness() {
     const status = await settingsApi.status()
     imageReady.value = status.image.ready
     videoReady.value = status.video.ready
+    faceSwapReady.value = status.face_swap.ready
     videoModel.value = status.video.model || ''
     ttsReady.value = status.tts.ready
   } catch {
     // 取不到就不拦：真正的门槛在服务端入队那一步，这里只是提前说一句。
     imageReady.value = true
     videoReady.value = true
+    faceSwapReady.value = true
     ttsReady.value = true
   }
 }
+
+const faceSwapActive = computed(() =>
+  [faceSwap.value?.preview_job, faceSwap.value?.full_job].some((job) => job && ACTIVE_JOB_STATUS.includes(job.status)),
+)
 
 // 脚本在跑、有镜头作业在途、或成片还在合成时轮询；都落定就停表，不留空转定时器。
 const pollLoop = createPollLoop(
@@ -2136,12 +2211,12 @@ const pollLoop = createPollLoop(
     // 后端媒体循环 5s 才向方舟查一次视频任务，图片也在同一个 tick 里落定：
     // 前端比这更密只是白打详情请求，看不到更早的状态。
     interval: 5000,
-    shouldContinue: () => generating.value || rendering.value || publishActive.value,
+    shouldContinue: () => generating.value || rendering.value || faceSwapActive.value || publishActive.value,
   },
 )
 
 function syncPolling() {
-  if (generating.value || rendering.value || publishActive.value) pollLoop.start()
+  if (generating.value || rendering.value || faceSwapActive.value || publishActive.value) pollLoop.start()
   else pollLoop.stop()
 }
 
@@ -3466,6 +3541,23 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
 
 .wb-alert {
   margin: 8px 16px 0;
+}
+
+.template-description {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.template-description video {
+  width: 120px;
+  max-height: 180px;
+  border-radius: 8px;
+  background: #000;
+}
+
+.template-description p {
+  margin: 4px 0 0;
 }
 
 .wb-body {

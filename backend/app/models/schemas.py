@@ -599,6 +599,7 @@ class ModelPurpose(str, Enum):
     IMAGE = "image"
     VIDEO = "video"
     TTS = "tts"
+    FACE_SWAP = "face_swap"
 
 
 class ReasoningMode(str, Enum):
@@ -692,6 +693,7 @@ class PurposeStatus(BaseModel):
     ready: bool = False
     model: Optional[str] = None
     config_id: Optional[int] = None
+    supports_vision: bool = False
 
 
 class KnowledgeStatus(BaseModel):
@@ -714,6 +716,7 @@ class ReadinessStatus(BaseModel):
     video: PurposeStatus = Field(default_factory=PurposeStatus)
     # 配音是可选能力：不参与短视频页面的准入，只在工作台的配音开关处给提示。
     tts: PurposeStatus = Field(default_factory=PurposeStatus)
+    face_swap: PurposeStatus = Field(default_factory=PurposeStatus)
     kb: KnowledgeStatus = Field(default_factory=KnowledgeStatus)
 
 
@@ -3041,6 +3044,7 @@ class AppMessageItem(BaseModel):
 # 这三档白名单直接抄方舟的入参取值（词表在 ``services/media/__init__.py``）：
 # 界面上选出来的值要能原样进请求体，中间不翻译。
 VideoPlatform = Literal["douyin", "kuaishou", "other"]
+VideoCreationMode = Literal["idea", "template_remake", "face_swap"]
 VideoGenMode = Literal["t2v", "first_frame", "first_last_frame", "reference"]
 VideoRatio = Literal["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
 VideoResolution = Literal["480p", "720p", "1080p"]
@@ -3551,12 +3555,25 @@ class VideoStageProgress(BaseModel):
     expired: int = 0
 
 
+class VideoFaceSwapOptions(BaseModel):
+    character_id: str = Field(..., min_length=1, max_length=64)
+    consent_confirmed: bool = False
+    strength: float = Field(default=0.8, ge=0.3, le=1.0)
+
+
+class VideoFaceSwapInfo(VideoFaceSwapOptions):
+    source_duration_s: int
+    preview_job: Optional[MediaJobOut] = None
+    full_job: Optional[MediaJobOut] = None
+
+
 class VideoProjectItem(BaseModel):
     """列表里的一行。``status`` 是脚本阶段状态，首帧、片段与成片分别汇总。"""
 
     id: int
     title: str
     platform: VideoPlatform = "douyin"
+    creation_mode: VideoCreationMode = "idea"
     status: str = "analyzing"
     error_msg: Optional[str] = None
     shot_count: int = 0
@@ -3583,6 +3600,10 @@ class VideoProjectDetail(VideoProjectItem):
     # 项目角色组（video_character.id 的字符串形式）。有效条数上限由服务层按
     # config.CHARACTER_MAX_PER_PROJECT 裁，这里只挡「一次请求塞爆」。
     character_ids: List[str] = Field(default_factory=list, max_length=10)
+    template_material_id: Optional[int] = None
+    template_url: str = ""
+    template_name: str = ""
+    face_swap: Optional[VideoFaceSwapInfo] = None
     shots: List[VideoShotOut] = Field(default_factory=list)
     # 当前项目的剧情体检：随 brief / 角色 / 分镜实时计算，不读历史运行快照。
     drama_checkup: VideoDramaCheckup = Field(default_factory=VideoDramaCheckup)
@@ -3591,11 +3612,14 @@ class VideoProjectDetail(VideoProjectItem):
 
 
 class VideoProjectCreate(BaseModel):
-    """新建项目：一句话想法进来，创作卡与分镜由那条内置流程产出。"""
+    """新建想法项目、模板重制项目或原片换脸项目。"""
 
     title: Optional[str] = Field(default=None, max_length=128)
     platform: VideoPlatform = "douyin"
-    idea: str = Field(..., min_length=1, max_length=4000)
+    creation_mode: VideoCreationMode = "idea"
+    idea: str = Field(default="", max_length=4000)
+    template_material_id: Optional[int] = None
+    face_swap: Optional[VideoFaceSwapOptions] = None
     # 想直接指定成片时长就填这里；不填由策划师按选题定。
     duration_s: Optional[int] = Field(default=None, ge=5, le=60)
     requirement: Optional[str] = Field(default=None, max_length=512)
@@ -3640,6 +3664,10 @@ class TtsPreviewIn(BaseModel):
 
     text: str = Field(min_length=1, max_length=512)
     voice: Optional[str] = Field(default=None, max_length=128)
+
+
+class VideoFaceSwapRenderRequest(BaseModel):
+    preview: bool = False
 
 
 class VideoRenderRequest(BaseModel):

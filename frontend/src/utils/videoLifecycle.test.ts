@@ -24,6 +24,7 @@ function project(overrides: Partial<VideoProjectItem> = {}): VideoProjectItem {
     title: '测试短片',
     platform: 'douyin',
     status: 'ready',
+    creation_mode: 'idea',
     error_msg: null,
     shot_count: 0,
     duration_s: 0,

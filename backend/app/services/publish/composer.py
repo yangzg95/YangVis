@@ -33,6 +33,7 @@ import asyncio
 import logging
 import math
 import re
+import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -877,6 +878,8 @@ async def compose(
     voiceover: VoiceoverPlan | None = None,
     *,
     progress: ProgressCallback | None = None,
+    preserve_audio: bool = False,
+    original_audio: Path | None = None,
 ) -> None:
     """把 ``sources`` 按顺序合成到 ``out_path``；失败抛 :class:`PublishComposeError`。
 
@@ -886,6 +889,56 @@ async def compose(
     """
     if not sources:
         raise PublishComposeError("没有可合成的片段")
+    if preserve_audio:
+        if voiceover is not None or len(sources) != 1:
+            raise PublishComposeError("保留原声只支持一条换脸全片，且不能叠加 TTS")
+        if original_audio is None:
+            shutil.copyfile(sources[0], out_path)
+            await _emit(progress, ComposeProgress("storing", 92, "原片与音轨原样保留", 1, 1))
+            return
+        if not original_audio.is_file():
+            raise PublishComposeError("原片音源已不在服务器上")
+        exe = ffmpeg_exe()
+        total_s = await probe_duration(exe, original_audio)
+        args = [
+            exe,
+            "-nostdin",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(sources[0]),
+            "-i",
+            str(original_audio),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            _AUDIO_BITRATE,
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+        code, stderr = await _run_ffmpeg(
+            args,
+            stage="原声音轨封装",
+            duration_s=total_s,
+            on_progress=(lambda fraction: _emit(
+                progress,
+                ComposeProgress("mux", _stage_percent(88, 96, fraction), "正在保留原片音轨"),
+            )) if progress is not None else None,
+        )
+        if code != 0 or not _output_ok(out_path):
+            detail_error = stderr.strip()[-_STERR_TAIL:] or f"退出码 {code}"
+            raise PublishComposeError(f"ffmpeg 原声音轨封装失败：{detail_error}")
+        await _emit(progress, ComposeProgress("storing", 92, "换脸画面与原片音轨已封装", 1, 1))
+        return
     exe = ffmpeg_exe()
     list_file = out_path.parent / "concat.txt"
     write_concat_list(sources, list_file)

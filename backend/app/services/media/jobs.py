@@ -27,13 +27,13 @@ base64 内联在发送那一刻才拼出来，不进数据库——否则一条 
 是那种「错了就多花钱」的东西。位子只约束**提交**，不约束轮询：查询不占上游并发，而且
 只有持续查才能发现跑完了。
 
-本进程正在执行的作业 id 记在 :data:`_IN_FLIGHT` 里。它存在的唯一理由是把「这条还在
-我手里跑」和「上个进程死时留下的」分开——两者在数据库里长得一模一样，把在跑的当成遗留
-重来一次，就会出现两个协程写同一行。重启后它是空的，于是所有遗留行都正确地变成待接管。
+本进程正在执行的作业 id 记在 :data:`_IN_FLIGHT` 里，只用于减少同进程重复派发；跨 worker
+的互斥由 ``claim_until`` 数据库租约保证。进程崩溃后租约到期，其他 worker 可以原子接管。
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -57,12 +57,13 @@ from app.services.media import (
     JOB_SUCCEEDED,
     KIND_IMAGE,
     KIND_VIDEO,
+    PROVIDER_FACESWAP,
     ROLE_FIRST_FRAME,
     ROLE_LAST_FRAME,
     ROLE_REFERENCE_IMAGE,
     ROLE_REFERENCE_VIDEO,
 )
-from app.services.media import ark, store
+from app.services.media import ark, faceswap, store
 from app.services.model_config import default_model_config
 from app.timeutil import db_now
 
@@ -76,6 +77,8 @@ settings: Settings = get_settings()
 MEDIA_MAX_ATTEMPTS = 3
 # 一轮 tick 最多推进多少条，防止某个账号堆了几百条时一轮把上游打满。
 MEDIA_TICK_BATCH = 24
+# 数据库认领租约：覆盖一次上游提交/轮询与产物下载；进程崩溃后由其他 worker 接管。
+MEDIA_CLAIM_SECONDS = 15 * 60
 
 _ROLE_BY_NAME = {
     ROLE_FIRST_FRAME: ROLE_FIRST_FRAME,
@@ -119,6 +122,39 @@ def resolve_media_config(db: Session, owner_id: int, kind: str) -> ModelConfig:
     return config
 
 
+def _faceswap_config(
+    db: Session, job: MediaJob, *, require_tested: bool = False
+) -> Optional[ModelConfig]:
+    """优先使用入队时绑定的服务；无绑定兼容执行前取默认配置。"""
+    config = (
+        db.get(ModelConfig, job.model_config_id)
+        if job.model_config_id
+        else default_model_config(db, job.owner_id, ModelPurpose.FACE_SWAP)
+    )
+    db.refresh(job)
+    if job.status == JOB_CANCELLED:
+        return None
+    if config is None or config.owner_id != job.owner_id or config.purpose != ModelPurpose.FACE_SWAP.value:
+        _mark_terminal(
+            job,
+            JOB_FAILED,
+            code="NoModelConfig",
+            message="换脸作业绑定的服务配置已不存在，请重新发起",
+        )
+        db.commit()
+        return None
+    if require_tested and not config.last_test_ok:
+        _mark_terminal(
+            job,
+            JOB_FAILED,
+            code="ConfigNotTested",
+            message=f"换脸模型「{config.title}」还没通过连通性测试：请先在设置页测试成功后再渲染",
+        )
+        db.commit()
+        return None
+    return config
+
+
 # ---- 入队 -------------------------------------------------------------------
 
 
@@ -130,21 +166,31 @@ def enqueue(
     biz_type: str,
     biz_id: object,
     request: Dict[str, Any],
-    config: ModelConfig,
+    config: Optional[ModelConfig] = None,
+    provider: str = "ark",
 ) -> MediaJob:
     """写一条 ``queued`` 作业，**不发请求**。
 
     入队与提交分开，是为了让并发限制、幂等重试、重启续跑三件事只有「作业表」这一个
     地方要管。接口返回时作业已经在库里，界面立刻是「排队中」。
     """
+    if provider == PROVIDER_FACESWAP and kind != KIND_VIDEO:
+        raise MediaJobError("换脸作业必须使用视频类型，以共享现有视频并发位子")
+    if provider != PROVIDER_FACESWAP and config is None:
+        raise MediaJobError("方舟媒体作业入队时必须提供模型配置")
+    model_name = (
+        config.model_name if config is not None else str(request.get("model_name") or "").strip()
+    )
+    if not model_name:
+        raise MediaJobError("换脸作业缺少 model_name：请传入模型配置或在 request 中指定")
     job = MediaJob(
         owner_id=owner_id,
-        provider="ark",
+        provider=provider,
         kind=kind,
         biz_type=biz_type,
         biz_id=str(biz_id),
-        model_config_id=config.id,
-        model_name=config.model_name,
+        model_config_id=config.id if config is not None else None,
+        model_name=model_name,
         status=JOB_QUEUED,
         request=request,
     )
@@ -157,7 +203,7 @@ def enqueue(
         kind,
         biz_type,
         biz_id,
-        config.model_name,
+        model_name,
     )
     return job
 
@@ -270,31 +316,119 @@ def _mark_terminal(job: MediaJob, status: str, *, code: str = "", message: str =
     job.finished_at = db_now()
 
 
-async def _store_artifact(db: Session, job: MediaJob, url: str) -> None:
+def _commit_nonterminal(
+    db: Session, job: MediaJob, values: Dict[str, Any], *, allow_succeeded: bool = False
+) -> bool:
+    """原子写入非终态字段；取消或已结束时让迟到响应直接失效。"""
+    excluded = set(JOB_FINAL_STATES)
+    if allow_succeeded:
+        excluded.discard(JOB_SUCCEEDED)
+    result = db.execute(
+        update(MediaJob)
+        .where(MediaJob.id == job.id, MediaJob.status.notin_(tuple(excluded)))
+        .values(**values)
+    )
+    db.commit()
+    db.refresh(job)
+    return result.rowcount == 1
+
+
+def _claim_available(now: datetime):
+    return or_(MediaJob.claim_until.is_(None), MediaJob.claim_until <= now)
+
+
+def _claim_job(db: Session, job_id: int) -> Optional[Tuple[MediaJob, datetime]]:
+    """用一条条件 UPDATE 认领作业，避免多 worker 同时提交同一条。"""
+    now = db_now()
+    claim_until = now + timedelta(seconds=MEDIA_CLAIM_SECONDS)
+    result = db.execute(
+        update(MediaJob)
+        .where(
+            MediaJob.id == job_id,
+            MediaJob.status.notin_(tuple(JOB_FINAL_STATES)),
+            _claim_available(now),
+        )
+        .values(claim_until=claim_until)
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        return None
+    db.commit()
+    return db.get(MediaJob, job_id), claim_until
+
+
+def _release_claim(db: Session, job_id: int, claim_until: datetime) -> None:
+    db.execute(
+        update(MediaJob)
+        .where(MediaJob.id == job_id, MediaJob.claim_until == claim_until)
+        .values(claim_until=None)
+    )
+    db.commit()
+
+
+def _begin_submission(db: Session, job: MediaJob) -> bool:
+    now = db_now()
+    result = db.execute(
+        update(MediaJob)
+        .where(MediaJob.id == job.id, MediaJob.status.notin_(tuple(JOB_FINAL_STATES)))
+        .values(
+            submitted_at=now,
+            attempts=MediaJob.attempts + 1,
+            last_polled_at=now,
+        )
+    )
+    db.commit()
+    db.refresh(job)
+    return result.rowcount == 1
+
+
+async def _store_artifact(
+    db: Session, job: MediaJob, url: str, *, preserve_cancel: bool = False
+) -> None:
     """把上游产物转存到本地磁盘——渲染链上唯一不能省的一步。"""
     max_bytes = (
         settings.MEDIA_VIDEO_MAX_BYTES
         if job.kind == KIND_VIDEO
         else settings.MEDIA_IMAGE_MAX_BYTES
     )
-    job.status = JOB_DOWNLOADING
-    db.commit()
+    if preserve_cancel:
+        # 轮询/提交结束到真正开始下载之间也可能被用户取消。
+        db.refresh(job)
+        if job.status == JOB_CANCELLED:
+            return
+    if not _commit_nonterminal(db, job, {"status": JOB_DOWNLOADING}, allow_succeeded=True):
+        return
 
     raw = await ark.download(url, max_bytes=max_bytes)
+    # cancel() 用另一条 session；下载期间提交的取消不能被子协程再写成成功。
+    db.refresh(job)
+    if job.status == JOB_CANCELLED:
+        return
     blob = store.store_blob(_project_id_of(job), raw)
-    job.rel_path = blob.rel_path
-    job.mime = blob.mime
-    job.file_size = blob.size
-    job.status = JOB_SUCCEEDED
-    job.error_code = None
-    job.error_msg = None
-    # 从提交算到产物落盘：这一列在工作台上就是「这条渲染花了多久」，含上游排队时间。
-    # 图片那一次同步调用与视频的轮询等待都归在里面，口径只有一处。
     now = db_now()
-    if job.submitted_at is not None:
-        job.elapsed_ms = int((now - job.submitted_at).total_seconds() * 1000)
-    job.finished_at = now
-    db.commit()
+    elapsed_ms = (
+        int((now - job.submitted_at).total_seconds() * 1000)
+        if job.submitted_at is not None
+        else job.elapsed_ms
+    )
+    stored = _commit_nonterminal(
+        db,
+        job,
+        {
+            "rel_path": blob.rel_path,
+            "mime": blob.mime,
+            "file_size": blob.size,
+            "status": JOB_SUCCEEDED,
+            "error_code": None,
+            "error_msg": None,
+            "elapsed_ms": elapsed_ms,
+            "finished_at": now,
+        },
+        allow_succeeded=True,
+    )
+    if not stored:
+        store.delete_blob(blob.rel_path)
+        return
     logger.info(
         "media job stored: id=%s kind=%s mime=%s bytes=%s -> %s",
         job.id,
@@ -328,16 +462,30 @@ async def _store_last_frame(db: Session, job: MediaJob, url: str) -> bool:
 
 def _on_failure(db: Session, job: MediaJob, exc: Exception) -> None:
     """按 ``retriable`` 分流：可重试的回队列排队子，不可重试的直接判死。"""
+    if job.status == JOB_CANCELLED:
+        return
     ark_error = exc if isinstance(exc, ark.ArkError) else None
-    retriable = bool(ark_error and ark_error.retriable)
-    code = ark_error.code if ark_error else type(exc).__name__
+    faceswap_error = exc if isinstance(exc, faceswap.FaceSwapError) else None
+    provider_error = ark_error or faceswap_error
+    retriable = bool(provider_error and provider_error.retriable)
+    code = provider_error.code if provider_error else type(exc).__name__
     message = str(exc)
 
     if retriable and job.attempts < MEDIA_MAX_ATTEMPTS:
-        job.status = JOB_QUEUED
-        # 「已提交」这个事实要跟着擦掉：留着它，下一轮会去轮询一个可能根本没建起来的
-        # 任务，或者把一条待重发的图片作业当成在跑。
-        job.submitted_at = None
+        # 换脸任务已有 remote_task_id 时，续跑只能查原任务或重下原产物。擦掉
+        # submitted_at 会让下一轮重新 submit，即使业务侧幂等键不变也可能重复扣费。
+        keep_submission = (
+            job.provider == PROVIDER_FACESWAP
+            and job.submitted_at is not None
+            and bool(job.remote_task_id)
+        )
+        if keep_submission:
+            job.status = (
+                JOB_DOWNLOADING if job.status == JOB_DOWNLOADING else JOB_RUNNING
+            )
+        else:
+            job.status = JOB_QUEUED
+            job.submitted_at = None
         job.error_code = code
         job.error_msg = message[:512]
         job.last_polled_at = None
@@ -363,10 +511,8 @@ def _on_failure(db: Session, job: MediaJob, exc: Exception) -> None:
 
 async def _submit(db: Session, job: MediaJob, config: ModelConfig) -> None:
     """把一条未提交的作业交给上游。"""
-    job.submitted_at = db_now()
-    job.attempts += 1
-    job.last_polled_at = db_now()
-    db.commit()
+    if not _begin_submission(db, job):
+        return
 
     if job.kind == KIND_IMAGE:
         request = job.request or {}
@@ -382,50 +528,73 @@ async def _submit(db: Session, job: MediaJob, config: ModelConfig) -> None:
             images=images,
             watermark=bool(request.get("watermark")),
         )
-        job.status = JOB_RUNNING
-        job.response = {"url": result.url, "size": result.size}
-        job.usage = result.usage
-        db.commit()
+        if not _commit_nonterminal(
+            db,
+            job,
+            {
+                "status": JOB_RUNNING,
+                "response": {"url": result.url, "size": result.size},
+                "usage": result.usage,
+            },
+        ):
+            return
         await _store_artifact(db, job, result.url)
         return
 
     await _inject_chain_frame(db, job)
+    db.refresh(job)
+    if job.status == JOB_CANCELLED:
+        return
     submission = await ark.submit_video(
         config, content=build_video_content(job.request or {}), params=_video_params(job)
     )
-    job.remote_task_id = submission.task_id
-    job.status = JOB_RUNNING
+    db.execute(
+        update(MediaJob).where(MediaJob.id == job.id).values(remote_task_id=submission.task_id)
+    )
     db.commit()
+    db.refresh(job)
+    if job.status == JOB_CANCELLED:
+        try:
+            await ark.cancel_video_task(config, submission.task_id)
+        except Exception as exc:  # noqa: BLE001 - 本地已取消，上游失败只记录
+            logger.warning("ark cancel after late submit failed: job=%s error=%s", job.id, exc)
+        return
+    _commit_nonterminal(db, job, {"status": JOB_RUNNING})
 
 
 async def _poll(db: Session, job: MediaJob, config: ModelConfig) -> None:
     """查一次视频任务状态，并按上游给的结果往下推。"""
     state = await ark.get_video_task(config, str(job.remote_task_id))
-    job.last_polled_at = db_now()
+    db.refresh(job)
+    if job.status == JOB_CANCELLED:
+        return
     # 方舟任务刚创建的几秒内 GET 回来仍可能是 "queued"（上游排队中）。这个词与
     # 本地 JOB_QUEUED 字面相同、语义却不同：本地一旦把已提交作业写成 queued，它会
     # 同时落进两个选择器的缝隙——待提交只要 submitted_at IS NULL、待轮询只要
     # running/downloading——从此没有任何 tick 再碰它，直到 48 小时 stale 判死。
     # 已提交的作业在本地只允许 running/downloading 与终态，上游排队就映射成 running。
-    job.status = (
-        JOB_RUNNING if state.status == JOB_QUEUED else (state.status or job.status)
-    )
-    job.usage = state.usage or job.usage
-    job.response = _trim(state.raw)
-
+    values: Dict[str, Any] = {
+        "last_polled_at": db_now(),
+        "status": JOB_RUNNING if state.status == JOB_QUEUED else (state.status or job.status),
+        "usage": state.usage or job.usage,
+        "response": _trim(state.raw),
+    }
     if state.status in (JOB_FAILED, JOB_EXPIRED):
-        _mark_terminal(
-            job, state.status, code=state.error_code, message=state.error_message or "上游未给出原因"
+        values.update(
+            error_code=state.error_code,
+            error_msg=(state.error_message or "上游未给出原因")[:512],
+            finished_at=db_now(),
         )
-        db.commit()
-        logger.warning(
-            "media job failed upstream: id=%s code=%s error=%s",
-            job.id,
-            state.error_code,
-            state.error_message,
-        )
+        if _commit_nonterminal(db, job, values):
+            logger.warning(
+                "media job failed upstream: id=%s code=%s error=%s",
+                job.id,
+                state.error_code,
+                state.error_message,
+            )
         return
-    db.commit()
+    if not _commit_nonterminal(db, job, values):
+        return
 
     if state.status == JOB_SUCCEEDED:
         if not state.video_url:
@@ -439,10 +608,138 @@ async def _poll(db: Session, job: MediaJob, config: ModelConfig) -> None:
             await _store_last_frame(db, job, state.last_frame_url)
 
 
+def _faceswap_remote_key(task_id: str) -> str:
+    # 供应商 task id 长度不受本站控制；唯一索引列仍保持 64 字符，完整 id 存 response。
+    return f"{PROVIDER_FACESWAP}:{hashlib.sha256(task_id.encode()).hexdigest()[:55]}"
+
+
+def _faceswap_task_id(job: MediaJob) -> str:
+    """调用上游只用裸 task id；哈希键绝不能回退成任务 id。"""
+    response = job.response if isinstance(job.response, dict) else {}
+    task_id = str(response.get("task_id") or "")
+    if task_id:
+        return task_id
+    value = str(job.remote_task_id or "")
+    prefix = f"{PROVIDER_FACESWAP}:"
+    if value.startswith(prefix):
+        legacy_id = value[len(prefix) :]
+        if len(legacy_id) == 55 and all(char in "0123456789abcdef" for char in legacy_id):
+            raise MediaJobError("换脸作业缺少完整上游任务 id，请重新发起")
+        return legacy_id
+    return value
+
+
+def _record_faceswap_state(db: Session, job: MediaJob, state: faceswap.FaceSwapTask) -> bool:
+    """写入一次上游快照；成功但缺产物地址也在此判死。"""
+    values: Dict[str, Any] = {
+        "last_polled_at": db_now(),
+        "remote_task_id": _faceswap_remote_key(state.task_id),
+        "response": _trim({**state.raw, "task_id": state.task_id}, url_limit=8192),
+    }
+    if state.status == JOB_SUCCEEDED and not state.output_url:
+        values.update(
+            status=JOB_FAILED,
+            error_code="NoOutputUrl",
+            error_msg="换脸服务报成功但没给产物地址",
+            finished_at=db_now(),
+        )
+    elif state.status in (JOB_FAILED, JOB_EXPIRED, JOB_CANCELLED):
+        values.update(
+            status=state.status,
+            error_code=state.error_code
+            or ("UpstreamCancelled" if state.status == JOB_CANCELLED else ""),
+            error_msg=(
+                state.error_message
+                or ("上游任务已取消" if state.status == JOB_CANCELLED else "上游未给出原因")
+            )[:512],
+            finished_at=db_now(),
+        )
+    elif state.status == JOB_SUCCEEDED:
+        values["status"] = JOB_SUCCEEDED
+    else:
+        # 与方舟一样，上游 queued 不能落回本地 queued，否则会重新提交。
+        values["status"] = JOB_RUNNING
+    return _commit_nonterminal(db, job, values)
+
+
+async def _submit_faceswap(db: Session, job: MediaJob, config: ModelConfig) -> None:
+    request = job.request or {}
+    # 先提交幂等事实与尝试次数；网络超时后重发仍携带业务侧同一个幂等键。
+    if not _begin_submission(db, job):
+        return
+
+    state = await faceswap.submit(
+        config,
+        model=job.model_name or config.model_name,
+        source_url=str(request.get("source_url") or ""),
+        target_url=str(request.get("target_url") or ""),
+        start_s=request.get("start_s", 0.0),
+        duration_s=request.get("duration_s"),
+        strength=request.get("strength", 0.8),
+        idempotency_key=str(request.get("idempotency_key") or ""),
+    )
+    # 先持久化完整 task id；若提交期间已取消，立刻补发上游取消，避免孤儿计费任务。
+    db.execute(
+        update(MediaJob)
+        .where(MediaJob.id == job.id)
+        .values(
+            remote_task_id=_faceswap_remote_key(state.task_id),
+            response=_trim({**state.raw, "task_id": state.task_id}, url_limit=8192),
+        )
+    )
+    db.commit()
+    db.refresh(job)
+    if job.status == JOB_CANCELLED:
+        try:
+            await faceswap.cancel(config, state.task_id)
+        except Exception as exc:  # noqa: BLE001 - 本地已取消，上游失败只记录
+            logger.warning("faceswap cancel after late submit failed: job=%s error=%s", job.id, exc)
+        logger.warning("faceswap job %s cancelled during submit: remote=%s", job.id, state.task_id)
+        return
+
+    if not _record_faceswap_state(db, job, state):
+        return
+    if job.status == JOB_SUCCEEDED:
+        await _store_artifact(db, job, state.output_url, preserve_cancel=True)
+
+
+async def _poll_faceswap(db: Session, job: MediaJob, config: ModelConfig) -> None:
+    # 结束配置查询的读事务，HTTP 等待后的 refresh 才能看见另一条 session 的取消。
+    db.commit()
+    state = await faceswap.poll(config, _faceswap_task_id(job))
+    db.refresh(job)
+    if job.status == JOB_CANCELLED:
+        return
+    if not _record_faceswap_state(db, job, state):
+        return
+    if job.status == JOB_SUCCEEDED:
+        await _store_artifact(db, job, state.output_url, preserve_cancel=True)
+
+
+async def _advance_faceswap(db: Session, job: MediaJob) -> None:
+    """在 ``_config_for`` 之前按 provider 分流，换脸作业不触碰方舟提交/轮询。"""
+    config = _faceswap_config(
+        db, job, require_tested=job.status == JOB_QUEUED and job.submitted_at is None
+    )
+    if config is None:
+        return
+    if job.status == JOB_DOWNLOADING:
+        await _resume_download(db, job)
+    elif job.status == JOB_QUEUED:
+        if job.submitted_at is not None and job.remote_task_id:
+            if not _commit_nonterminal(db, job, {"status": JOB_RUNNING}):
+                return
+            await _poll_faceswap(db, job, config)
+        else:
+            await _submit_faceswap(db, job, config)
+    elif job.status == JOB_RUNNING:
+        await _poll_faceswap(db, job, config)
+
+
 async def _resume_download(db: Session, job: MediaJob) -> None:
     """从 ``response`` 里把上游 URL 捞出来接着存。"""
     body = job.response or {}
-    url = str(body.get("url") or body.get("video_url") or "")
+    url = str(body.get("url") or body.get("video_url") or body.get("output_url") or "")
     if not url:
         _mark_terminal(
             job,
@@ -452,10 +749,12 @@ async def _resume_download(db: Session, job: MediaJob) -> None:
         )
         db.commit()
         return
-    await _store_artifact(db, job, url)
+    await _store_artifact(
+        db, job, url, preserve_cancel=job.provider == PROVIDER_FACESWAP
+    )
 
 
-def _trim(body: Dict[str, Any]) -> Dict[str, Any]:
+def _trim(body: Dict[str, Any], *, url_limit: int = 1024) -> Dict[str, Any]:
     """原始响应按字段截断后入库：留结构、砍长度。
 
     方舟任务体里是 URL、状态、用量，值都很短；真撑爆 JSON 列的是以后可能加的长字段，
@@ -464,7 +763,11 @@ def _trim(body: Dict[str, Any]) -> Dict[str, Any]:
     trimmed: Dict[str, Any] = {}
     for key, value in (body or {}).items():
         if isinstance(value, str):
-            trimmed[key] = value[:1024]
+            if key == "task_id":
+                trimmed[key] = value
+            else:
+                limit = url_limit if key in ("url", "video_url", "output_url") else 1024
+                trimmed[key] = value[:limit]
         elif isinstance(value, (dict, list, int, float, bool)) or value is None:
             trimmed[key] = value
         else:
@@ -478,11 +781,13 @@ def _trim(body: Dict[str, Any]) -> Dict[str, Any]:
 def _due_poll_ids(db: Session) -> List[int]:
     """到点该重查的上游视频任务。"""
     due_before = db_now() - timedelta(seconds=settings.MEDIA_POLL_INTERVAL)
+    now = db_now()
     return [
         int(job_id)
         for job_id in db.execute(
             select(MediaJob.id)
             .where(MediaJob.kind == KIND_VIDEO)
+            .where(_claim_available(now))
             .where(
                 or_(
                     MediaJob.status.in_((JOB_RUNNING, JOB_DOWNLOADING)),
@@ -508,12 +813,14 @@ def _due_poll_ids(db: Session) -> List[int]:
 
 def _due_download_ids(db: Session) -> List[int]:
     """拿到 URL 却没存下来的（进程死在转存中途，或轮询刚置成这个状态）。"""
+    now = db_now()
     return [
         int(job_id)
         for job_id in db.execute(
             select(MediaJob.id)
             .where(MediaJob.status == JOB_DOWNLOADING)
             .where(MediaJob.submitted_at.is_not(None))
+            .where(_claim_available(now))
             .order_by(MediaJob.id)
             .limit(MEDIA_TICK_BATCH)
         ).scalars().all()
@@ -527,6 +834,7 @@ def _due_image_ids(db: Session) -> List[int]:
     已经返回、要么此刻正在 :data:`_IN_FLIGHT` 里，而后者在下面会被滤掉。待提交的队头
     不在这里取，它和视频走同一条并发口子（见 :func:`_due_submit_ids`）。
     """
+    now = db_now()
     return [
         int(job_id)
         for job_id in db.execute(
@@ -534,6 +842,7 @@ def _due_image_ids(db: Session) -> List[int]:
             .where(MediaJob.kind == KIND_IMAGE)
             .where(MediaJob.status == JOB_RUNNING)
             .where(MediaJob.submitted_at.is_not(None))
+            .where(_claim_available(now))
             .order_by(MediaJob.id)
             .limit(MEDIA_TICK_BATCH)
         ).scalars().all()
@@ -728,11 +1037,21 @@ async def _advance(job_id: int) -> None:
     ``services/workflows/exec.py`` 里并行组「一步一 session」同一处理。
     """
     db = SessionLocal()
+    claim_until: Optional[datetime] = None
     try:
-        job = db.get(MediaJob, job_id)
-        if job is None:
+        claimed = _claim_job(db, job_id)
+        if claimed is None:
+            return
+        job, claim_until = claimed
+        if job.status == JOB_CANCELLED:
+            return
+        if job.provider == PROVIDER_FACESWAP:
+            await _advance_faceswap(db, job)
             return
         config = _config_for(db, job)
+        db.refresh(job)
+        if job.status == JOB_CANCELLED:
+            return
         if config is None:
             _mark_terminal(
                 job,
@@ -761,8 +1080,8 @@ async def _advance(job_id: int) -> None:
                     job.id,
                     job.remote_task_id,
                 )
-                job.status = JOB_RUNNING
-                db.commit()
+                if not _commit_nonterminal(db, job, {"status": JOB_RUNNING}):
+                    return
                 await _poll(db, job, config)
             else:
                 await _submit(db, job, config)
@@ -779,6 +1098,12 @@ async def _advance(job_id: int) -> None:
         except Exception:  # noqa: BLE001 - 连失败都写不进去就是数据库本身的问题
             logger.exception("media job failure could not be persisted: id=%s", job_id)
     finally:
+        if claim_until is not None:
+            try:
+                _release_claim(db, job_id, claim_until)
+            except Exception:  # noqa: BLE001 - 租约到期后会自行接管
+                db.rollback()
+                logger.exception("media job claim release failed: id=%s", job_id)
         db.close()
         _IN_FLIGHT.discard(job_id)
 
@@ -909,7 +1234,23 @@ async def cancel(db: Session, owner_id: int, job_id: int) -> MediaJob:
     if job.status in (JOB_CANCELLED, JOB_EXPIRED, JOB_FAILED):
         return job
 
-    if job.kind == KIND_VIDEO and job.remote_task_id and job.status in (JOB_QUEUED, JOB_RUNNING):
+    if job.provider == PROVIDER_FACESWAP:
+        if job.remote_task_id and job.status in (JOB_QUEUED, JOB_RUNNING):
+            config = (
+                db.get(ModelConfig, job.model_config_id)
+                if job.model_config_id
+                else default_model_config(db, job.owner_id, ModelPurpose.FACE_SWAP)
+            )
+            if config is not None and config.owner_id == job.owner_id and config.purpose == ModelPurpose.FACE_SWAP.value:
+                try:
+                    await faceswap.cancel(config, _faceswap_task_id(job))
+                except Exception as exc:  # noqa: BLE001 - 上游取消失败不改变本地取消事实
+                    logger.warning(
+                        "upstream faceswap cancel failed, cancelling locally anyway: job=%s error=%s",
+                        job.id,
+                        exc,
+                    )
+    elif job.kind == KIND_VIDEO and job.remote_task_id and job.status in (JOB_QUEUED, JOB_RUNNING):
         config = _config_for(db, job)
         if config is not None:
             try:

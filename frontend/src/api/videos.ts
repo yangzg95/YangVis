@@ -16,6 +16,7 @@ import type { RunStatus, RunStepStatus } from './workflows'
 export type VideoPlatform = 'douyin' | 'kuaishou' | 'other'
 /** 首帧流是默认档；``first_last_frame`` 还没开（尾帧要另起一条产物链路），界面上禁用。 */
 export type VideoGenMode = 't2v' | 'first_frame' | 'first_last_frame' | 'reference'
+export type VideoCreationMode = 'idea' | 'template_remake' | 'face_swap'
 export type VideoRatio = 'adaptive' | '21:9' | '16:9' | '4:3' | '1:1' | '3:4' | '9:16'
 export type VideoResolution = '480p' | '720p' | '1080p'
 export type VideoImageSize = '1K' | '2K' | '4K'
@@ -267,10 +268,23 @@ export interface VideoStageProgress {
   expired: number
 }
 
+export interface VideoFaceSwapOptions {
+  character_id: string
+  consent_confirmed: boolean
+  strength: number
+}
+
+export interface VideoFaceSwapInfo extends VideoFaceSwapOptions {
+  source_duration_s: number
+  preview_job: MediaJob | null
+  full_job: MediaJob | null
+}
+
 export interface VideoProjectItem {
   id: number
   title: string
   platform: VideoPlatform
+  creation_mode: VideoCreationMode
   /** 仅脚本阶段；首帧、片段与成片分别看下面三个字段。 */
   status: VideoProjectStatus | string
   error_msg: string | null
@@ -297,6 +311,10 @@ export interface VideoProjectDetail extends VideoProjectItem {
   publish: VideoPublish
   /** 项目角色组：人物库 id（字符串形式），上限见 MAX_CHARACTERS_PER_PROJECT。 */
   character_ids: string[]
+  template_material_id: number | null
+  template_url: string
+  template_name: string
+  face_swap: VideoFaceSwapInfo | null
   shots: VideoShot[]
   /** 最近一次脚本生成的现场；运行记录被留存清理删掉后为 null。 */
   script_run: VideoScriptRun | null
@@ -307,7 +325,10 @@ export interface VideoProjectDetail extends VideoProjectItem {
 export interface VideoProjectCreate {
   title?: string
   platform: VideoPlatform
+  creation_mode?: VideoCreationMode
   idea: string
+  template_material_id?: number
+  face_swap?: VideoFaceSwapOptions
   /** 想直接指定成片时长就填这里，不填由策划师按选题定。 */
   duration_s?: number
   requirement?: string
@@ -408,6 +429,13 @@ export const videosApi = {
       url: `/office/videos/${id}/clips`,
       method: 'POST',
       data: { shot_ids: shotIds, reference_previous: referencePrevious },
+      skipErrorToast: true,
+    }),
+  renderFaceSwap: (id: number, preview: boolean) =>
+    request<VideoProjectDetail>({
+      url: `/office/videos/${id}/face-swap`,
+      method: 'POST',
+      data: { preview },
       skipErrorToast: true,
     }),
   renderCover: (id: number) =>

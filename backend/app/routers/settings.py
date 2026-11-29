@@ -24,7 +24,7 @@ from app.models.schemas import (
     TestResult,
 )
 from app.services.knowledge import KnowledgeService
-from app.services.media import ark, tts
+from app.services.media import ark, faceswap, tts
 from app.services.model_config import ModelConfigService
 from app.services.providers import probe_embedding_dimension, test_chat_model
 
@@ -131,6 +131,8 @@ async def test_model(
         ok, message = await ark.probe(config)
     elif config.purpose == ModelPurpose.TTS.value:
         ok, message = await tts.probe(config, settings.TTS_DEFAULT_VOICE)
+    elif config.purpose == ModelPurpose.FACE_SWAP.value:
+        ok, message = await faceswap.probe(config)
     else:
         ok, message = await test_chat_model(config)
 
@@ -159,6 +161,7 @@ def readiness_status(
         (ModelPurpose.IMAGE, "image"),
         (ModelPurpose.VIDEO, "video"),
         (ModelPurpose.TTS, "tts"),
+        (ModelPurpose.FACE_SWAP, "face_swap"),
     ):
         config = service.get_default(purpose)
         if config is not None:
@@ -169,6 +172,7 @@ def readiness_status(
                     ready=config.last_test_ok,
                     model=config.model_name,
                     config_id=config.id,
+                    supports_vision=config.supports_vision,
                 ),
             )
 

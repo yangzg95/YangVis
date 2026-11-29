@@ -1272,6 +1272,12 @@ class VideoProject(Base):
     # 档案在脚本生成时拼进提示词，形象图在渲染时并进每镜的参考图请求。旧库补列前读到
     # NULL，服务层一律按空角色组处理。
     character_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # idea | template_remake | face_swap；存量项目补列后一律按 idea 处理。
+    creation_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="idea")
+    template_material_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # 模板视频只用于本地抽帧分析；缓存文本后重跑脚本不再重复消耗视觉模型额度。
+    template_analysis: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    face_swap: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
@@ -1412,6 +1418,7 @@ class MediaJob(Base):
 
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_polled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    claim_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     elapsed_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 

@@ -33,6 +33,7 @@ _ENDPOINT_SUFFIXES = (
     "/contents/generations/tasks",
     "/images/generations",
     "/audio/speech",
+    "/v1/swap",
     "/embeddings",
     "/responses",
     "/completions",

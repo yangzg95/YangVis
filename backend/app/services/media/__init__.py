@@ -46,6 +46,8 @@ JOB_SUBMITTED_STATES = frozenset({JOB_RUNNING, JOB_DOWNLOADING})
 # 占并发位子的状态：从提交成功到产物落地，上游一直在为我占着额度。
 JOB_ACTIVE_STATES = frozenset({JOB_RUNNING, JOB_DOWNLOADING})
 
+PROVIDER_FACESWAP = "faceswap"
+
 KIND_VIDEO = "video"
 KIND_IMAGE = "image"
 

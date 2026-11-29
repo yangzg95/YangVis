@@ -26,9 +26,10 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
-from sqlalchemy import Select, delete, func, select
+from sqlalchemy import Select, and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -50,6 +51,8 @@ from app.models.schemas import (
     PublishJobProgress,
     VideoBrief,
     VideoDramaCheckup,
+    VideoFaceSwapInfo,
+    VideoFaceSwapOptions,
     VideoParams,
     VideoProjectDetail,
     VideoProjectItem,
@@ -104,6 +107,8 @@ from app.services.videos.normalize import (
     shots_from_model,
     text_of,
 )
+from app.services.videos.probe import probe_video_duration
+from app.services.videos.template import analyze_template
 from app.services.workflows.builtin import finish_builtin_step, start_builtin
 from app.services.workflows.defs import WorkflowService
 from app.services.workflows.runs import (
@@ -242,6 +247,20 @@ def _style_note(style: Dict[str, Any]) -> str:
     return f"全片风格（每一镜的提示词都要贴住它）：{'；'.join(parts)}\n\n" if parts else ""
 
 
+def _template_note(project: VideoProject) -> str:
+    if project.creation_mode != "template_remake":
+        return ""
+    note = (
+        "模板重制模式：以下结论来自模板视频的本地抽帧视觉理解，不是原视频引用。"
+        "请沿用其节奏、钩子与镜头组织，按本项目角色和补充要求重新演绎；"
+        "这是近似重制，不承诺动作逐帧一致，不要复制原片品牌标识、字幕或受保护内容。\n\n"
+    )
+    analysis = str(project.template_analysis or "").strip()
+    if analysis:
+        note += f"模板视觉分析（仅作为结构参考）：\n{analysis}\n\n"
+    return note
+
+
 def _script_inputs(
     project: VideoProject, brief_note: str = "", characters_note: str = ""
 ) -> Dict[str, str]:
@@ -277,6 +296,7 @@ def _script_inputs(
             f"用户的补充要求：{project.requirement}\n\n" if project.requirement else ""
         ),
         "brief_note": brief_note,
+        "template_note": _template_note(project),
         "max_shots": str(settings.VIDEO_MAX_SHOTS),
     }
 
@@ -487,6 +507,15 @@ class VideoService:
         """脚本阶段的门槛：得先有一份验证过的默认对话模型（与简历、幻灯片同一约定）。"""
         return require_chat_model(self._db, self._owner_id)
 
+    def require_vision_chat_config(self) -> ModelConfig:
+        config = self.require_chat_config()
+        if not config.supports_vision:
+            raise ValueError(
+                f"对话模型「{config.title}」未开启图片理解，无法分析模板视频；"
+                "请到「系统设置 → 模型管理」勾选「图片理解」"
+            )
+        return config
+
     def require_image_config(self) -> ModelConfig:
         """渲染阶段的门槛：媒体配置要求**已经通过探测**，理由见 :func:`resolve_media_config`。"""
         return media_jobs.resolve_media_config(self._db, self._owner_id, KIND_IMAGE)
@@ -494,6 +523,38 @@ class VideoService:
     def require_video_config(self) -> ModelConfig:
         """片段渲染的门槛：用途 ``video`` 的那一条，同样要求已通过探测。"""
         return media_jobs.resolve_media_config(self._db, self._owner_id, KIND_VIDEO)
+
+    def require_face_swap_config(self) -> ModelConfig:
+        config = default_model_config(self._db, self._owner_id, ModelPurpose.FACE_SWAP)
+        if config is None:
+            raise ValueError("尚未配置换脸服务：请到「模型与集成」新增用途为「换脸」的配置")
+        if not config.last_test_ok:
+            raise ValueError("换脸服务还没通过连通性测试，请先在设置页测试成功")
+        return config
+
+    def _template_asset(self, material_id: Optional[int]) -> MaterialAsset:
+        if not material_id:
+            raise ValueError("请选择一条模板视频")
+        try:
+            asset = self._materials().get_asset(material_id)
+        except LookupError as exc:
+            raise ValueError("模板视频不存在或已被删除，请重新选择") from exc
+        if asset.kind != "video":
+            raise ValueError("模板必须是视频素材")
+        if not asset.rel_path or not (settings.upload_media_path / asset.rel_path).is_file():
+            raise ValueError("模板视频文件已丢失，请重新上传")
+        return asset
+
+    def _public_media_url(self, rel_path: str) -> str:
+        base = (settings.PUBLIC_MEDIA_BASE_URL or "").strip().rstrip("/")
+        if not base:
+            raise ValueError(
+                "原片换脸与「参考上一版」都需要公网地址：请先配置 PUBLIC_MEDIA_BASE_URL（本站对外 origin）"
+            )
+        url = store.resolve_url(rel_path)
+        if not url:
+            raise ValueError("媒体路径不合法，无法生成公网地址")
+        return f"{base}/{url.lstrip('/')}"
 
     # -- 项目 -----------------------------------------------------------------
 
@@ -551,57 +612,146 @@ class VideoService:
         character_ids: Optional[List[str]] = None,
         mode: str = "standard",
         story: Optional[Dict[str, Any]] = None,
+        creation_mode: str = "idea",
+        template_material_id: Optional[int] = None,
+        face_swap: Optional[Dict[str, Any]] = None,
         start_run: bool = True,
     ) -> VideoProject:
-        """落一行项目并为它建一条脚本运行。
-
-        ``title`` 留空时从想法里掐一段：列表页得说得出这是哪个片子，而用户在
-        只写了一句话想法的时候并不想再起一个名字。
-
-        ``start_run=False`` 只落项目行、不建 workflow_run：MCP 集成端点自带
-        分镜入库，建一条永远没人驱动的 pending 运行只会让工作台一直转圈。
-        """
+        """落项目行；换脸项目同时建立原片单镜并自动提交 3 秒试换。"""
+        if creation_mode not in ("idea", "template_remake", "face_swap"):
+            raise ValueError("未知的短视频创建模式")
         clean_idea = (idea or "").strip()
-        if not clean_idea:
+        clean_requirement = (requirement or "").strip()
+        if creation_mode == "idea" and not clean_idea:
             raise ValueError("请先写下这条短视频的想法")
+        if creation_mode == "template_remake" and not clean_requirement:
+            raise ValueError("请写清模板里要保留什么、改变什么")
+
+        template: Optional[MaterialAsset] = None
         normalized_cast = self._normalize_character_ids(character_ids)
+        face_options: Optional[VideoFaceSwapOptions] = None
+        source_duration = 0
+        if creation_mode in ("template_remake", "face_swap"):
+            template = self._template_asset(template_material_id)
+        if creation_mode == "template_remake":
+            self.require_vision_chat_config()
+        if creation_mode == "template_remake" and not normalized_cast:
+            raise ValueError("请选择要出镜或换入的目标人物")
+        if creation_mode == "template_remake":
+            clean_idea = clean_idea or f"参考「{template.name}」重制短视频"
+        if creation_mode == "face_swap":
+            self.require_face_swap_config()
+            self._public_media_url(str(template.rel_path))
+            face_options = VideoFaceSwapOptions(**(face_swap or {}))
+            if not face_options.consent_confirmed:
+                raise ValueError("请确认已获得目标人物本人授权，并拥有模板视频的使用权")
+            normalized_cast = self._normalize_character_ids([face_options.character_id])
+            target = self._characters().characters_for(normalized_cast).get(face_options.character_id)
+            if target is None or target.deleted_at is not None:
+                raise ValueError("目标人物不存在或已被删除，请重新选择")
+            if not target.rel_path or not (settings.upload_media_path / target.rel_path).is_file():
+                raise ValueError("目标人物的形象图已丢失，请先重新上传")
+            self._public_media_url(str(target.rel_path))
+            source_duration = probe_video_duration(settings.upload_media_path / str(template.rel_path))
+            if source_duration > 60:
+                raise ValueError("首期原片换脸最长支持 60 秒，请先截短模板视频")
+            clean_idea = f"原片换脸：{template.name} → {target.name}"
+
         brief = (
             VideoBrief(
                 mode="drama" if mode == "drama" else "standard",
                 story=story if mode == "drama" else None,
-                duration_s=duration_s or 15,
+                duration_s=duration_s or (source_duration if source_duration else 15),
             ).model_dump()
-            if mode == "drama" or duration_s
+            if mode == "drama" or duration_s or source_duration
             else {}
         )
         brief = normalize_brief(brief, normalized_cast)
+        project_params = VideoParams(**(params or {})).model_dump()
+        if creation_mode == "face_swap":
+            project_params.update(tts_enabled=False, generate_audio=False, chain_clips=False)
 
         project = VideoProject(
             owner_id=self._owner_id,
             title=(title or "").strip()[:128] or clean_idea[:24],
             platform=platform,
+            creation_mode=creation_mode,
+            template_material_id=template.id if template else None,
+            face_swap=face_options.model_dump() | {"source_duration_s": source_duration}
+            if face_options
+            else None,
             idea=clean_idea,
-            requirement=(requirement or "").strip()[:512] or None,
+            requirement=clean_requirement[:512] or None,
             brief=brief,
             script="",
             style=VideoStyle(**(style or {})).model_dump() if style else {},
-            params=VideoParams(**(params or {})).model_dump(),
+            params=project_params,
             publish={},
-            # 建档时就选好的项目角色组：未知 id 在归一阶段丢掉，脚本运行直接能用。
             character_ids=normalized_cast,
         )
-        self._db.add(project)
-        self._db.commit()
-        self._db.refresh(project)
-        if start_run:
+        try:
+            self._db.add(project)
+            self._db.flush()
+            if creation_mode == "face_swap":
+                shot = VideoShot(
+                    project_id=project.id,
+                    owner_id=self._owner_id,
+                    sort_order=0,
+                    start_s=0,
+                    duration_s=source_duration,
+                    scene="原片换脸",
+                    scene_key="",
+                    camera="保持原片镜头",
+                    action="保持原片动作，仅替换目标人脸",
+                    dialogue="",
+                    on_screen_text="",
+                    image_prompt="",
+                    video_prompt="保持原片动作与镜头，仅替换目标人脸",
+                    gen_mode=MODE_REFERENCE,
+                    material_ids=[str(template.id)],
+                )
+                self._db.add(shot)
+            self._db.flush()
+            project_id, shot_id = project.id, shot.id if creation_mode == "face_swap" else None
+            self._db.commit()
+            self._db.refresh(project)
+        except Exception:
+            self._db.rollback()
+            raise
+        if creation_mode == "face_swap":
+            try:
+                self.render_face_swap(project_id, preview=True)
+            except Exception:
+                self._db.rollback()
+                self._db.execute(
+                    delete(MediaJob).where(
+                        MediaJob.owner_id == self._owner_id,
+                        MediaJob.biz_type == BIZ_VIDEO_SHOT,
+                        MediaJob.biz_id == str(shot_id),
+                    )
+                )
+                self._db.execute(
+                    delete(VideoShot).where(
+                        VideoShot.id == shot_id,
+                        VideoShot.owner_id == self._owner_id,
+                    )
+                )
+                self._db.execute(
+                    delete(VideoProject).where(
+                        VideoProject.id == project_id,
+                        VideoProject.owner_id == self._owner_id,
+                    )
+                )
+                self._db.commit()
+                raise
+        elif start_run:
             self._start_script_run(project)
         logger.info(
-            "video project created: id=%s owner=%s title=%r idea_chars=%s duration=%s characters=%s",
+            "video project created: id=%s owner=%s mode=%s title=%r characters=%s",
             project.id,
             self._owner_id,
+            creation_mode,
             project.title,
-            len(clean_idea),
-            duration_s,
             project.character_ids,
         )
         return project
@@ -619,11 +769,14 @@ class VideoService:
             project.platform = str(fields["platform"])
         if fields.get("idea") is not None:
             clean_idea = str(fields["idea"]).strip()
-            if not clean_idea:
+            if not clean_idea and project.creation_mode == "idea":
                 raise ValueError("想法不能为空")
             project.idea = clean_idea
         if fields.get("requirement") is not None:
-            project.requirement = str(fields["requirement"]).strip()[:512] or None
+            clean_requirement = str(fields["requirement"]).strip()[:512] or None
+            if project.creation_mode == "template_remake" and clean_requirement != project.requirement:
+                project.template_analysis = None
+            project.requirement = clean_requirement
         if fields.get("brief") is not None:
             brief = VideoBrief(**fields["brief"]).model_dump()
             if brief.get("mode") == "drama" and isinstance(brief.get("story"), dict):
@@ -637,9 +790,15 @@ class VideoService:
             project.style = VideoStyle(**fields["style"]).model_dump()
         if fields.get("params") is not None:
             project.params = VideoParams(**fields["params"]).model_dump()
+            if project.creation_mode == "face_swap":
+                project.params.update(tts_enabled=False, generate_audio=False, chain_clips=False)
         if fields.get("publish") is not None:
             project.publish = VideoPublish(**fields["publish"]).model_dump()
         if fields.get("character_ids") is not None:
+            if project.creation_mode == "face_swap":
+                target_id = str((project.face_swap or {}).get("character_id") or "")
+                if set(map(str, fields["character_ids"])) != {target_id}:
+                    raise ValueError("原片换脸项目不能更换目标人物，请新建项目")
             # 空列表也是显式语义（清空角色组），所以认 None 而不是 falsy。
             project.character_ids = self._normalize_character_ids(fields["character_ids"])
         project.brief = normalize_brief(project.brief, project.character_ids)
@@ -746,10 +905,20 @@ class VideoService:
         状态会让用户看不出这次到底喂了什么。
         """
         project = self.get_project(project_id)
+        if project.creation_mode == "face_swap":
+            raise ValueError("原片换脸项目不使用脚本与分镜编辑")
+        if requirement is not None:
+            clean_requirement = requirement.strip()[:512] or None
+            if (
+                project.creation_mode == "template_remake"
+                and clean_requirement != project.requirement
+            ):
+                project.template_analysis = None
+            project.requirement = clean_requirement
+        if project.creation_mode == "template_remake" and not project.template_analysis:
+            self.require_vision_chat_config()
         if running_subjects(self._db, self._owner_id, SUBJECT_VIDEO_PROJECT, [project.id]):
             raise ValueError("该项目正在生成脚本，请勿重复触发")
-        if requirement is not None:
-            project.requirement = requirement.strip()[:512] or None
         if duration_s:
             merged = dict(project.brief or {})
             merged["duration_s"] = duration_s
@@ -790,6 +959,27 @@ class VideoService:
             + "\n\n"
         )
 
+    async def _prepare_template_analysis(
+        self, project: VideoProject, run: WorkflowRun
+    ) -> WorkflowRun:
+        """抽帧分析成功后补进本次运行输入；重跑脚本直接复用项目里的文本快照。"""
+        if not str(project.template_analysis or "").strip():
+            config = self.require_vision_chat_config()
+            template = self._template_asset(project.template_material_id)
+            project.template_analysis = await analyze_template(
+                config,
+                settings.upload_media_path / str(template.rel_path),
+                project.requirement or "",
+            )
+            self._db.commit()
+            self._db.refresh(project)
+        inputs = dict(run.inputs or {})
+        inputs["template_note"] = _template_note(project)
+        run.inputs = inputs
+        self._db.commit()
+        self._db.refresh(run)
+        return run
+
     async def run_script(
         self, project_id: int, expected_mode: Optional[str] = None
     ) -> None:
@@ -814,6 +1004,8 @@ class VideoService:
             project.title,
         )
         try:
+            if project.creation_mode == "template_remake":
+                run = await self._prepare_template_analysis(project, run)
             step = await finish_builtin_step(
                 self._db, self._owner_id, run.id, step_key=STEP_SCRIPT
             )
@@ -919,6 +1111,8 @@ class VideoService:
         排队的结果，不是一个可以被前端独立维护的事实，两处各写一遍迟早对不上。
         """
         project = self.get_project(project_id)
+        if project.creation_mode == "face_swap":
+            raise ValueError("原片换脸项目保留唯一的原片镜头，不能编辑分镜")
         if len(shots) > settings.VIDEO_MAX_SHOTS:
             raise ValueError(f"一个项目最多 {settings.VIDEO_MAX_SHOTS} 个镜头")
         if shot_beats is None and any("beat_id" in item for item in shots):
@@ -1002,6 +1196,8 @@ class VideoService:
         「这次生成 N 张」，回来只有 N-1 张，那比一次拒绝难查得多。
         """
         project = self.get_project(project_id)
+        if project.creation_mode == "face_swap":
+            raise ValueError("原片换脸项目没有分镜首帧，请使用换脸面板")
         config = self.require_image_config()
         rows = self.shots_of(project_id)
         wanted_ids = {int(item) for item in shot_ids or ()}
@@ -1065,6 +1261,93 @@ class VideoService:
         )
         return created
 
+    def _face_swap_jobs(self, project_id: int) -> Dict[str, MediaJob]:
+        rows = self.shots_of(project_id)
+        if not rows:
+            return {}
+        jobs = list(
+            self._db.scalars(
+                select(MediaJob)
+                .where(
+                    MediaJob.owner_id == self._owner_id,
+                    MediaJob.biz_type == BIZ_VIDEO_SHOT,
+                    MediaJob.biz_id == str(rows[0].id),
+                    MediaJob.provider == "faceswap",
+                )
+                .order_by(MediaJob.id)
+            ).all()
+        )
+        result: Dict[str, MediaJob] = {}
+        for job in jobs:
+            key = "preview" if (job.request or {}).get("preview") else "full"
+            result[key] = job
+        return result
+
+    def render_face_swap(self, project_id: int, *, preview: bool) -> MediaJob:
+        """提交 3 秒试换或全片；全片必须先有一份成功的试换结果。"""
+        # 同一项目的 active 检查与入队必须串行，避免并发请求各自通过后重复计费。
+        project = self._db.scalar(
+            self._scope(select(VideoProject).where(VideoProject.id == project_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if project is None:
+            raise LookupError("短视频项目不存在")
+        if project.creation_mode != "face_swap":
+            raise ValueError("这个项目不是原片换脸项目")
+        config = self.require_face_swap_config()
+        rows = self.shots_of(project_id)
+        if len(rows) != 1:
+            raise ValueError("换脸项目缺少唯一的原片镜头，请删除项目后重建")
+        row = rows[0]
+        latest = self._face_swap_jobs(project_id)
+        active = [job for job in latest.values() if job.status not in JOB_FINAL_STATES]
+        if active:
+            raise ValueError("已有换脸作业在运行，请等它结束")
+        if latest.get("full") and latest["full"].status == JOB_SUCCEEDED:
+            raise ValueError("全片换脸已经完成；如需更换人物，请新建一个项目")
+        if not preview:
+            previous = latest.get("preview")
+            if previous is None or previous.status != JOB_SUCCEEDED or not previous.rel_path:
+                raise ValueError("请先完成 3 秒试换并确认效果，再提交全片")
+
+        template = self._template_asset(project.template_material_id)
+        options = VideoFaceSwapOptions(**(project.face_swap or {}))
+        target = self._characters().characters_for([options.character_id]).get(options.character_id)
+        if target is None or target.deleted_at is not None or not target.rel_path:
+            raise ValueError("目标人物或形象图已不可用，请重新选择人物并重建项目")
+        if not (settings.upload_media_path / target.rel_path).is_file():
+            raise ValueError("目标人物的形象图文件已丢失，请重新上传并重建项目")
+        duration = min(3, int((project.face_swap or {}).get("source_duration_s") or row.duration_s))
+        if not preview:
+            duration = int((project.face_swap or {}).get("source_duration_s") or row.duration_s)
+        request_body = {
+            "project_id": project.id,
+            "source_rel_path": template.rel_path,
+            "target_rel_path": target.rel_path,
+            "source_url": self._public_media_url(str(template.rel_path)),
+            "target_url": self._public_media_url(str(target.rel_path)),
+            "start_s": 0,
+            "duration_s": duration,
+            "strength": options.strength,
+            "preview": preview,
+            "idempotency_key": f"{project.id}-{uuid.uuid4()}",
+        }
+        job = media_jobs.enqueue(
+            self._db,
+            self._owner_id,
+            kind=KIND_VIDEO,
+            provider="faceswap",
+            biz_type=BIZ_VIDEO_SHOT,
+            biz_id=row.id,
+            request=request_body,
+            config=config,
+        )
+        row.video_job_id = job.id
+        self._db.commit()
+        logger.info("face swap queued: project=%s preview=%s job=%s", project.id, preview, job.id)
+        return job
+
     def render_clips(
         self,
         project_id: int,
@@ -1094,6 +1377,8 @@ class VideoService:
         首帧单独渲——跨场景硬接会把上一个场景的人或物拖进这一镜，比原来的跳切更糟。
         """
         project = self.get_project(project_id)
+        if project.creation_mode == "face_swap":
+            raise ValueError("原片换脸请使用换脸面板的「3 秒试换 / 生成全片」，不要走分镜渲染")
         config = self.require_video_config()
         if reference_previous and not (settings.PUBLIC_MEDIA_BASE_URL or "").strip():
             raise ValueError(
@@ -1347,7 +1632,27 @@ class VideoService:
             config=config,
         )
 
-    async def cancel_job(self, job_id: int) -> MediaJob:
+    async def cancel_job(self, project_id: int, job_id: int) -> MediaJob:
+        self.get_project(project_id)
+        shot_ids = {str(row.id) for row in self.shots_of(project_id)}
+        job = self._db.scalar(
+            select(MediaJob).where(
+                MediaJob.id == job_id,
+                MediaJob.owner_id == self._owner_id,
+                or_(
+                    and_(
+                        MediaJob.biz_type == BIZ_VIDEO_SHOT,
+                        MediaJob.biz_id.in_(shot_ids),
+                    ),
+                    and_(
+                        MediaJob.biz_type == BIZ_VIDEO_COVER,
+                        MediaJob.biz_id == str(project_id),
+                    ),
+                ),
+            )
+        )
+        if job is None:
+            raise LookupError("作业不存在")
         return await media_jobs.cancel(self._db, self._owner_id, job_id)
 
     def save_frame_to_material(self, project_id: int, shot_id: int) -> MaterialAsset:
@@ -1467,6 +1772,12 @@ class VideoService:
             raise ValueError("这个项目已有成片合成在进行，等它结束再发起")
 
         clip_jobs = self._latest_jobs([row.video_job_id for row in rows])
+        if project.creation_mode == "face_swap":
+            if allow_missing:
+                raise ValueError("原片换脸只能合成完整全片，不能跳过镜头出草稿")
+            current_job = clip_jobs.get(rows[0].video_job_id)
+            if current_job is not None and (current_job.request or {}).get("preview"):
+                raise ValueError("当前结果是 3 秒试换片段，请确认效果并生成全片后再合成")
         missing: List[int] = []
         included: List[VideoShot] = []
         sources: List[str] = []
@@ -1515,6 +1826,10 @@ class VideoService:
         if tts_snapshot:
             # 不开配音时 request 里干脆不带这个键，runner 按缺失即无声处理。
             request["tts"] = tts_snapshot
+        if project.creation_mode == "face_swap":
+            template = self._template_asset(project.template_material_id)
+            request["preserve_audio"] = True
+            request["source_rel_path"] = str(template.rel_path)
         job = PublishJob(
             owner_id=self._owner_id,
             project_id=project_id,
@@ -1553,7 +1868,7 @@ class VideoService:
         按保留序列重新累加传进来；为 ``None`` 时走完整片的原始起点。
         """
         params = project.params or {}
-        if not params.get("tts_enabled"):
+        if project.creation_mode == "face_swap" or not params.get("tts_enabled"):
             return None
 
         config = default_model_config(self._db, self._owner_id, ModelPurpose.TTS)
@@ -1741,6 +2056,7 @@ class VideoService:
             id=project.id,
             title=project.title,
             platform=project.platform,
+            creation_mode=project.creation_mode or "idea",
             status=status,
             error_msg=error_msg,
             shot_count=stats[0],
@@ -1829,6 +2145,23 @@ class VideoService:
             for key, value in (project.publish or {}).items()
             if key in VideoPublish.model_fields
         }
+        template_url = ""
+        template_name = ""
+        if project.template_material_id:
+            template = self._materials().materials_for([str(project.template_material_id)]).get(
+                str(project.template_material_id)
+            )
+            if template is not None and template.deleted_at is None and template.rel_path:
+                template_url = store.resolve_url(template.rel_path)
+                template_name = template.name
+        face_jobs = self._face_swap_jobs(project.id) if project.creation_mode == "face_swap" else {}
+        face_info = None
+        if project.face_swap:
+            face_info = VideoFaceSwapInfo(
+                **project.face_swap,
+                preview_job=_job_out(face_jobs.get("preview")),
+                full_job=_job_out(face_jobs.get("full")),
+            )
         return VideoProjectDetail(
             **base.model_dump(),
             idea=project.idea or "",
@@ -1841,6 +2174,10 @@ class VideoService:
             # 旧库补列前读到 NULL，按空角色组兜底；已删除角色的残留 id 原样带出，
             # 前端按「人物已删除」占位，下一次保存经 _normalize_character_ids 清掉。
             character_ids=[str(item) for item in (project.character_ids or [])],
+            template_material_id=project.template_material_id,
+            template_url=template_url,
+            template_name=template_name,
+            face_swap=face_info,
             drama_checkup=self._drama_checkup(project, rows, brief),
             shots=[
                 VideoShotOut(

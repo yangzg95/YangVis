@@ -39,6 +39,7 @@ from app.models.schemas import (
     TtsPreviewIn,
     VideoClipRenderRequest,
     VideoComposeIn,
+    VideoFaceSwapRenderRequest,
     VideoProjectCreate,
     VideoProjectDetail,
     VideoProjectItem,
@@ -160,11 +161,13 @@ def create_project(
     对话模型和想法都在这里同步校验，模型调用交给后台任务：一次两阶段的流程要
     几十秒，留给 ``BackgroundTasks`` 才是能跑完的地方。
     """
-    service.require_chat_config()
+    if payload.creation_mode != "face_swap":
+        service.require_chat_config()
     try:
         project = service.create_project(
             title=payload.title,
             platform=payload.platform,
+            creation_mode=payload.creation_mode,
             idea=payload.idea,
             duration_s=payload.duration_s,
             requirement=payload.requirement,
@@ -173,16 +176,23 @@ def create_project(
             character_ids=payload.character_ids,
             mode=payload.mode,
             story=payload.story.model_dump() if payload.story else None,
+            template_material_id=payload.template_material_id,
+            face_swap=payload.face_swap.model_dump() if payload.face_swap else None,
+            start_run=payload.creation_mode != "face_swap",
         )
     except ValueError as exc:
         # MediaJobError 也在这一档：它是 ValueError 的子类，媒体门槛的拒绝与
         # 参数校验的拒绝在界面上是同一种东西。
         return APIResponse(code=-1, message=str(exc))
 
-    background.add_task(
-        _script_task, service.owner_id, project.id, (project.brief or {}).get("mode")
+    if project.creation_mode != "face_swap":
+        background.add_task(
+            _script_task, service.owner_id, project.id, (project.brief or {}).get("mode")
+        )
+    return APIResponse(
+        data=service.to_item(project),
+        message="已开始生成 3 秒试换" if project.creation_mode == "face_swap" else "已开始生成脚本",
     )
-    return APIResponse(data=service.to_item(project), message="已开始生成脚本")
 
 
 @router.get("/{project_id}", response_model=APIResponse[VideoProjectDetail])
@@ -369,6 +379,25 @@ def render_cover(
     )
 
 
+@router.post("/{project_id}/face-swap", response_model=APIResponse[VideoProjectDetail])
+def render_face_swap(
+    project_id: int,
+    payload: VideoFaceSwapRenderRequest,
+    service: VideoService = Depends(get_service),
+) -> APIResponse[VideoProjectDetail]:
+    """重跑 3 秒试换，或在试换成功后提交全片。"""
+    try:
+        service.render_face_swap(project_id, preview=payload.preview)
+    except LookupError as exc:
+        raise _not_found(exc) from exc
+    except ValueError as exc:
+        return APIResponse(code=-1, message=str(exc))
+    return APIResponse(
+        data=service.to_detail(service.get_project(project_id)),
+        message="已开始生成 3 秒试换" if payload.preview else "已开始生成全片",
+    )
+
+
 @router.post(
     "/{project_id}/jobs/{job_id}/cancel", response_model=APIResponse[VideoProjectDetail]
 )
@@ -379,8 +408,7 @@ async def cancel_job(
 ) -> APIResponse[VideoProjectDetail]:
     """取消一条作业。已完成的取消不掉（那是「重做」，不是「取消」）。"""
     try:
-        service.get_project(project_id)
-        await service.cancel_job(job_id)
+        await service.cancel_job(project_id, job_id)
     except LookupError as exc:
         raise _not_found(exc) from exc
     except ValueError as exc:

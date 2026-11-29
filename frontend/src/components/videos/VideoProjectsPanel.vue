@@ -78,7 +78,7 @@
           </a-select-opt-group>
         </a-select>
       </a-space>
-      <a-button type="primary" :disabled="!chatReady" @click="openCreate">
+      <a-button type="primary" @click="openCreate">
         <PlusOutlined /> 新建短视频
       </a-button>
     </div>
@@ -98,13 +98,20 @@
           <span v-else class="cover-thumb cover-empty">9:16</span>
         </template>
         <template v-else-if="column.key === 'title'">
-          <div class="cell-title">{{ record.title }}</div>
+          <div class="cell-title">
+            {{ record.title }}
+            <a-tag v-if="record.creation_mode !== 'idea'" :color="record.creation_mode === 'face_swap' ? 'magenta' : 'blue'">
+              {{ creationModeLabel(record.creation_mode) }}
+            </a-tag>
+          </div>
           <div class="cell-sub">
             {{ platformText(record.platform) }} · {{ record.shot_count }} 镜 ·
             {{ record.duration_s }} 秒
           </div>
         </template>
         <template v-else-if="column.key === 'script'">
+          <a-tag v-if="record.creation_mode === 'face_swap'" color="magenta">原片换脸</a-tag>
+          <template v-else>
           <!-- 脚本状态来自认领这条片子的运行，点它直接看那次运行的现场。 -->
           <a-tooltip :title="statusHint(record.status, record.error_msg)">
             <a-tag
@@ -116,6 +123,7 @@
               {{ lifecycleFor(record, 'script').text }}
             </a-tag>
           </a-tooltip>
+          </template>
         </template>
         <template v-else-if="['frames', 'clips', 'publish'].includes(column.key)">
           <a-tooltip :title="lifecycleFor(record, column.key).hint">
@@ -140,6 +148,7 @@
           <a-space :size="4" wrap>
             <a-button size="small" type="link" @click="openWorkbench(record)">工作台</a-button>
             <a-popconfirm
+              v-if="record.creation_mode !== 'face_swap'"
               title="重新生成会整包替换创作卡、口播文案与全部分镜（含已保存内容），已渲出的首帧与片段将不再挂在新镜头上，确认继续？"
               ok-text="重新生成"
               cancel-text="取消"
@@ -179,20 +188,24 @@
       v-model:open="createModal.open"
       title="新建短视频"
       :confirm-loading="createModal.submitting"
-      ok-text="生成脚本"
+      :ok-text="createModal.creationMode === 'face_swap' ? '创建并试换' : createModal.creationMode === 'template_remake' ? '创建并生成脚本' : '生成脚本'"
+      :ok-button-props="{ disabled: Boolean(createReadinessHint) }"
       cancel-text="取消"
       width="640px"
       @ok="onCreate"
     >
       <a-form layout="vertical" class="create-form">
-        <a-form-item label="想法" required>
-          <a-textarea
-            v-model:value="createModal.idea"
-            :rows="3"
-            :maxlength="4000"
-            placeholder="一句话说清这条片子要讲什么、给谁看。例如：教普通打工人三步做出老板看得懂的季度复盘"
-          />
+        <a-form-item label="创建方式" required>
+          <a-radio-group v-model:value="createModal.creationMode" button-style="solid" @change="onCreationModeChange">
+            <a-radio-button value="idea">一句话生成</a-radio-button>
+            <a-radio-button value="template_remake">模板重制</a-radio-button>
+            <a-radio-button value="face_swap">原片换脸</a-radio-button>
+          </a-radio-group>
+          <div class="hint">想法项目从文案生成分镜；模板重制近似演绎参考视频；换脸保留原片动作与镜头，仅替换目标人脸。</div>
         </a-form-item>
+        <a-alert v-if="createReadinessHint" type="warning" show-icon class="create-readiness" :message="createReadinessHint">
+          <template #action><a-button size="small" type="primary" @click="goToSettings">去配置</a-button></template>
+        </a-alert>
         <a-form-item label="标题（可选）">
           <a-input
             v-model:value="createModal.title"
@@ -208,14 +221,37 @@
           </a-radio-group>
           <div class="hint">平台只影响策划师对节奏与时长的偏好，不写死任何平台规则。</div>
         </a-form-item>
-        <a-form-item label="内容模式">
+        <template v-if="createModal.creationMode !== 'idea'">
+          <a-form-item label="视频模板" required>
+            <a-button block @click="templatePickerOpen = true">
+              <VideoCameraOutlined /> {{ selectedTemplate ? selectedTemplate.name : '从素材库选择一个视频模板' }}
+            </a-button>
+            <video v-if="selectedTemplate?.url" :src="selectedTemplate.url" class="create-template-video" controls preload="metadata" muted playsinline />
+            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '原片需由本站提供公网地址，供换脸服务拉取；请确保拥有使用权。' : '模板视频只在服务端本地抽帧分析，不会发送给视频生成模型；请确保拥有使用权。' }}</div>
+          </a-form-item>
+          <a-form-item :label="createModal.creationMode === 'face_swap' ? '目标人物' : '出场人物'" required>
+            <a-button block @click="castPickerOpen = true">
+              <TeamOutlined /> {{ targetCastText || (createModal.creationMode === 'face_swap' ? '选择换入脸部的目标人物' : '从人物库选择出场人物') }}
+            </a-button>
+            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '换脸只使用一个目标人物的清晰形象图。' : '角色档案会喂给策划师与分镜师，形象图在渲染时自动注入。' }}</div>
+          </a-form-item>
+        </template>
+        <a-form-item v-if="createModal.creationMode === 'idea'" label="想法" required>
+          <a-textarea
+            v-model:value="createModal.idea"
+            :rows="3"
+            :maxlength="4000"
+            placeholder="一句话说清这条片子要讲什么、给谁看。例如：教普通打工人三步做出老板看得懂的季度复盘"
+          />
+        </a-form-item>
+        <a-form-item v-if="createModal.creationMode === 'idea'" label="内容模式">
           <a-radio-group v-model:value="createModal.mode" button-style="solid" size="small" @change="onModeChange">
             <a-radio-button value="standard">单线表达</a-radio-button>
             <a-radio-button value="drama">剧情对手戏</a-radio-button>
           </a-radio-group>
           <div class="hint">剧情模式会围绕人物目标、冲突、转折与结果生成多轮对白，并在分镜里标出所属节拍。</div>
         </a-form-item>
-        <a-form-item label="成片目标时长（可选）">
+        <a-form-item v-if="createModal.creationMode === 'idea'" label="成片目标时长（可选）">
           <a-input-number
             v-model:value="createModal.durationS"
             :min="5"
@@ -226,7 +262,7 @@
           />
           <div class="hint">单位秒，5-60。定下来后分镜会按它分配每一镜的时长。</div>
         </a-form-item>
-        <a-form-item label="出场角色（可选）">
+        <a-form-item v-if="createModal.creationMode === 'idea'" label="出场角色（可选）">
           <a-select
             v-model:value="createModal.characterIds"
             mode="multiple"
@@ -255,14 +291,34 @@
             {{ MAX_CHARACTERS_PER_PROJECT }} 个，也可以建好项目后在工作台调整。
           </div>
         </a-form-item>
-        <a-form-item label="补充要求（可选）">
+        <a-form-item v-if="createModal.creationMode === 'template_remake'" label="保留 / 改变说明" required>
+          <a-textarea
+            v-model:value="createModal.requirement"
+            :rows="3"
+            :maxlength="512"
+            placeholder="例如：保留三段式节奏与开场钩子，改变人物和场景，不复制原片字幕与品牌"
+          />
+          <div class="hint">必填：这是近似重制，不是逐帧换脸；请同时写清保留什么、改变什么。</div>
+        </a-form-item>
+        <a-form-item v-else-if="createModal.creationMode === 'idea'" label="补充要求（可选）">
           <a-input
             v-model:value="createModal.requirement"
             :maxlength="512"
             placeholder="例如：前 3 秒给结论，别出现公司名，结尾带一句行动号召"
           />
         </a-form-item>
-        <template v-if="createModal.mode === 'drama' && createModal.story">
+        <template v-if="createModal.creationMode === 'face_swap'">
+          <a-form-item label="换脸强度">
+            <a-slider v-model:value="createModal.faceStrength" :min="0.3" :max="1" :step="0.05" :marks="{ 0.3: '0.3', 1: '1.0' }" />
+            <div class="hint">当前 {{ createModal.faceStrength.toFixed(2) }}。强度越高，面部特征替换越明显。</div>
+          </a-form-item>
+          <a-form-item required>
+            <a-checkbox v-model:checked="createModal.consentConfirmed">我已获得目标人物本人授权，并拥有模板视频的使用权</a-checkbox>
+            <div class="hint">仅用于合法授权内容；换脸不会去除原片水印，也不会改变原片动作与镜头。</div>
+          </a-form-item>
+          <a-alert type="info" show-icon message="换脸服务配置" description="使用「模型与集成」中用途为「换脸」的通用 HTTP 服务配置。创建后会自动开始 3 秒试换，确认效果后才能生成全片。" />
+        </template>
+        <template v-if="createModal.creationMode === 'idea' && createModal.mode === 'drama' && createModal.story">
           <a-form-item label="一句话故事" required>
             <a-textarea
               v-model:value="createModal.story.logline"
@@ -315,6 +371,20 @@
       </a-form>
     </a-modal>
 
+    <MaterialPicker
+      v-model:open="templatePickerOpen"
+      :selected="createModal.templateMaterialId ? [String(createModal.templateMaterialId)] : []"
+      single
+      allowed-kind="video"
+      @confirm="onPickTemplate"
+    />
+    <CharacterPicker
+      v-model:open="castPickerOpen"
+      :selected="createModal.characterIds"
+      :max="createModal.creationMode === 'face_swap' ? 1 : MAX_CHARACTERS_PER_PROJECT"
+      @confirm="onPickCast"
+    />
+
     <!-- 进度与失败原因都长在这次项目的运行记录上，这里就是它的入口。 -->
     <WorkflowRunsDrawer
       v-model:open="runsOpen"
@@ -328,14 +398,18 @@
 <script setup lang="ts">
 import { computed, h, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { LoadingOutlined, PlusOutlined } from '@ant-design/icons-vue'
+import { LoadingOutlined, PlusOutlined, TeamOutlined, VideoCameraOutlined } from '@ant-design/icons-vue'
 import { Button, Empty, message, notification } from 'ant-design-vue'
 import {
   charactersApi,
+  materialsApi,
   MAX_CHARACTERS_PER_PROJECT,
   settingsApi,
   videosApi,
   type Character,
+  type MaterialAsset,
+  type MediaCapacityOut,
+  type VideoCreationMode,
   type VideoMode,
   type VideoPlatform,
   type VideoProjectItem,
@@ -344,6 +418,8 @@ import {
   type WorkflowRunSubject,
 } from '@/api'
 import WorkflowRunsDrawer from '@/components/WorkflowRunsDrawer.vue'
+import MaterialPicker from '@/components/videos/MaterialPicker.vue'
+import CharacterPicker from '@/components/videos/CharacterPicker.vue'
 import { errorText } from '@/utils/errors'
 import { fmtDateTime } from '@/utils/format'
 import { createPollLoop } from '@/utils/polling'
@@ -365,6 +441,11 @@ const projects = ref<VideoProjectItem[]>([])
 const loading = ref(false)
 const chatReady = ref(true)
 const imageReady = ref(true)
+const chatVisionReady = ref(false)
+const faceSwapReady = ref(true)
+const capacity = ref<MediaCapacityOut | null>(null)
+const readinessLoaded = ref(false)
+const readinessLoading = ref(false)
 const lifecycleFilter = ref('')
 // 标题搜索走后端（回车触发）；排序白名单在后端兜底，这里只存选中值。
 const keyword = ref('')
@@ -410,6 +491,10 @@ function statusHint(status: VideoProjectStatus | string, errorMsg: string | null
 const createModal = reactive<{
   open: boolean
   submitting: boolean
+  creationMode: VideoCreationMode
+  templateMaterialId: number | null
+  faceStrength: number
+  consentConfirmed: boolean
   idea: string
   title: string
   platform: VideoPlatform
@@ -421,6 +506,10 @@ const createModal = reactive<{
 }>({
   open: false,
   submitting: false,
+  creationMode: 'idea',
+  templateMaterialId: null,
+  faceStrength: 0.8,
+  consentConfirmed: false,
   idea: '',
   title: '',
   platform: 'douyin',
@@ -443,6 +532,29 @@ const characterOptions = computed(() =>
 const conflictPartyOptions = computed(() =>
   characterOptions.value.filter((item) => createModal.characterIds.includes(item.value)),
 )
+const videoTemplates = ref<MaterialAsset[]>([])
+const templatePickerOpen = ref(false)
+const castPickerOpen = ref(false)
+const selectedTemplate = computed(() =>
+  videoTemplates.value.find((item) => String(item.id) === String(createModal.templateMaterialId)),
+)
+const targetCastText = computed(() =>
+  createModal.characterIds.map((id) => characters.value.find((item) => String(item.id) === id)?.name || `人物 #${id}`).join('、'),
+)
+const createReadinessHint = computed(() => {
+  if (!readinessLoaded.value || readinessLoading.value) return '正在检查模型配置，请稍候'
+  const missing: string[] = []
+  if (createModal.creationMode !== 'face_swap') {
+    if (!chatReady.value) missing.push('对话')
+    if (createModal.creationMode === 'template_remake' && !chatVisionReady.value) {
+      missing.push('对话模型的图片理解能力')
+    }
+  } else {
+    if (!faceSwapReady.value) missing.push('换脸')
+    if (!capacity.value?.video_reference_ready) missing.push('公网媒体地址（PUBLIC_MEDIA_BASE_URL）')
+  }
+  return missing.length ? `创建前还缺：${missing.join('、')}。请先到设置页补齐并测试` : ''
+})
 
 function emptyStory(): VideoStory {
   return {
@@ -460,6 +572,10 @@ function onModeChange() {
 }
 
 function onCastChange(ids: string[]) {
+  if (createModal.creationMode === 'face_swap') {
+    createModal.characterIds = ids.slice(0, 1)
+    return
+  }
   // 多选组件自身不卡上限：在变更处截断并提示，比静默选不上更好解释。
   if (ids.length > MAX_CHARACTERS_PER_PROJECT) {
     message.warning(`一条片子最多选 ${MAX_CHARACTERS_PER_PROJECT} 个出场角色`)
@@ -484,9 +600,36 @@ async function loadCharacters() {
   }
 }
 
+function onCreationModeChange() {
+  if (createModal.creationMode === 'face_swap') createModal.characterIds = createModal.characterIds.slice(0, 1)
+}
+
+function onPickTemplate(ids: string[]) {
+  createModal.templateMaterialId = ids[0] ? Number(ids[0]) : null
+  templatePickerOpen.value = false
+  void loadVideoTemplates()
+}
+
+function onPickCast(ids: string[]) {
+  createModal.characterIds = createModal.creationMode === 'face_swap' ? ids.slice(0, 1) : ids.slice(0, MAX_CHARACTERS_PER_PROJECT)
+  castPickerOpen.value = false
+}
+
+async function loadVideoTemplates() {
+  try {
+    videoTemplates.value = (await materialsApi.list({ kind: 'video', limit: 200 })).items
+  } catch {
+    videoTemplates.value = []
+  }
+}
+
 function openCreate() {
   createModal.open = true
   createModal.submitting = false
+  createModal.creationMode = 'idea'
+  createModal.templateMaterialId = null
+  createModal.faceStrength = 0.8
+  createModal.consentConfirmed = false
   createModal.idea = ''
   createModal.title = ''
   createModal.platform = 'douyin'
@@ -496,6 +639,8 @@ function openCreate() {
   createModal.mode = 'standard'
   createModal.story = null
   void loadCharacters()
+  void loadVideoTemplates()
+  void loadReadiness()
 }
 
 // ---- 加载与轮询 --------------------------------------------------------------
@@ -556,14 +701,25 @@ function syncPolling() {
 }
 
 async function loadReadiness() {
+  if (readinessLoading.value) return
+  readinessLoading.value = true
   try {
-    const status = await settingsApi.status()
+    const [status, mediaCapacity] = await Promise.all([settingsApi.status(), videosApi.capacity()])
     chatReady.value = status.chat.ready
     imageReady.value = status.image.ready
+    chatVisionReady.value = status.chat.supports_vision === true
+    faceSwapReady.value = status.face_swap.ready
+    capacity.value = mediaCapacity
   } catch {
-    // 状态接口失败时按可用处理，真正的报错会在提交时冒出来。
-    chatReady.value = true
-    imageReady.value = true
+    // 新建前置条件不可猜：读不到明确拦住模板/换脸，避免提交后才暴露缺配置。
+    chatReady.value = false
+    imageReady.value = false
+    chatVisionReady.value = false
+    faceSwapReady.value = false
+    capacity.value = null
+  } finally {
+    readinessLoaded.value = true
+    readinessLoading.value = false
   }
 }
 
@@ -591,11 +747,39 @@ function goToSettings() {
 }
 
 async function onCreate() {
-  if (!createModal.idea.trim()) {
+  if (createReadinessHint.value) {
+    message.warning(createReadinessHint.value)
+    return
+  }
+  const isIdea = createModal.creationMode === 'idea'
+  const isFaceSwap = createModal.creationMode === 'face_swap'
+  if (isIdea && !createModal.idea.trim()) {
     message.warning('请先写一句想法')
     return
   }
-  if (createModal.mode === 'drama') {
+  if (createModal.creationMode === 'template_remake' && !createModal.requirement.trim()) {
+    message.warning('请写清模板里要保留什么、改变什么')
+    return
+  }
+  if (!isIdea) {
+    if (!createModal.templateMaterialId) {
+      message.warning('请先选择一个视频模板')
+      return
+    }
+    if (!selectedTemplate.value?.url) {
+      message.warning('视频模板文件已丢失或尚未加载，请重新选择')
+      return
+    }
+    if (!createModal.characterIds.length) {
+      message.warning(isFaceSwap ? '请选择换入脸部的目标人物' : '请选择出场人物')
+      return
+    }
+  }
+  if (isFaceSwap && !createModal.consentConfirmed) {
+    message.warning('请确认目标人物本人授权与模板视频使用权')
+    return
+  }
+  if (isIdea && createModal.mode === 'drama') {
     if (!createModal.story?.logline.trim()) {
       message.warning('剧情模式先写一句故事主线')
       return
@@ -607,18 +791,37 @@ async function onCreate() {
   }
   createModal.submitting = true
   try {
-    await videosApi.create({
-      idea: createModal.idea.trim(),
+    const created = await videosApi.create({
+      creation_mode: createModal.creationMode,
+      idea: isIdea ? createModal.idea.trim() : '',
       title: createModal.title.trim() || undefined,
       platform: createModal.platform,
-      duration_s: createModal.durationS ?? undefined,
-      requirement: createModal.requirement.trim() || undefined,
-      character_ids: createModal.characterIds,
-      mode: createModal.mode,
-      story: createModal.mode === 'drama' ? createModal.story ?? undefined : undefined,
+      ...(isIdea
+        ? {
+            duration_s: createModal.durationS ?? undefined,
+            requirement: createModal.requirement.trim() || undefined,
+            character_ids: createModal.characterIds,
+            mode: createModal.mode,
+            story: createModal.mode === 'drama' ? createModal.story ?? undefined : undefined,
+          }
+        : {
+            template_material_id: createModal.templateMaterialId!,
+            character_ids: createModal.characterIds,
+            requirement: createModal.creationMode === 'template_remake' ? createModal.requirement.trim() : undefined,
+          }),
+      ...(isFaceSwap
+        ? {
+            face_swap: {
+              character_id: createModal.characterIds[0],
+              consent_confirmed: true,
+              strength: createModal.faceStrength,
+            },
+          }
+        : {}),
     })
     createModal.open = false
-    message.success('已开始生成脚本，稍后在工作台里逐镜调整')
+    message.success(isFaceSwap ? '项目已创建，已自动开始 3 秒试换' : '已开始生成脚本，稍后在工作台里逐镜调整')
+    openWorkbench(created)
     await load()
   } catch (err) {
     message.error(errorText(err, '创建失败'))
@@ -651,6 +854,10 @@ async function onRemove(record: VideoProjectItem) {
 
 function platformText(platform: VideoPlatform | string): string {
   return { douyin: '抖音', kuaishou: '快手', other: '通用' }[platform] || platform
+}
+
+function creationModeLabel(mode: VideoCreationMode): string {
+  return { idea: '一句话生成', template_remake: '模板重制', face_swap: '原片换脸' }[mode] || mode
 }
 
 onMounted(() => {
@@ -739,6 +946,20 @@ onUnmounted(() => pollLoop.stop())
 
 .create-form :deep(.ant-form-item) {
   margin-bottom: 14px;
+}
+
+.create-readiness,
+.create-template-video {
+  margin-bottom: 14px;
+}
+
+.create-template-video {
+  display: block;
+  width: 100%;
+  max-height: 240px;
+  margin-top: 8px;
+  border-radius: 8px;
+  background: #000;
 }
 
 .cast-option {

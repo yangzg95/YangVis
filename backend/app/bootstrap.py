@@ -536,6 +536,28 @@ def _retire_project_assets(column_names) -> None:
             conn.execute(text("ALTER TABLE video_project ADD COLUMN character_ids JSON NULL"))
         logger.info("added video_project.character_ids")
 
+    if project_cols and "creation_mode" not in project_cols:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE video_project ADD COLUMN creation_mode "
+                    "VARCHAR(32) NOT NULL DEFAULT 'idea'"
+                )
+            )
+        logger.info("added video_project.creation_mode")
+    if project_cols and "template_material_id" not in project_cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE video_project ADD COLUMN template_material_id BIGINT NULL"))
+        logger.info("added video_project.template_material_id")
+    if project_cols and "template_analysis" not in project_cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE video_project ADD COLUMN template_analysis LONGTEXT NULL"))
+        logger.info("added video_project.template_analysis")
+    if project_cols and "face_swap" not in project_cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE video_project ADD COLUMN face_swap JSON NULL"))
+        logger.info("added video_project.face_swap")
+
     # 人物库软删除：角色删除先进回收期，旧库在这儿补 deleted_at；
     # 存量行读到 NULL，服务层一律按正常角色处理，行为与上线前一致。
     character_cols = column_names("video_character")
@@ -571,6 +593,10 @@ def _retire_project_assets(column_names) -> None:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE media_job ADD COLUMN last_frame_rel_path VARCHAR(512) NULL"))
         logger.info("added media_job.last_frame_rel_path")
+    if media_cols and "claim_until" not in media_cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE media_job ADD COLUMN claim_until DATETIME NULL"))
+        logger.info("added media_job.claim_until")
 
 
 def _backfill_default_projects() -> None:

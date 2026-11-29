@@ -227,13 +227,24 @@ async def run_publish_job(db: Session, job_id: int) -> None:
             # 一句看不懂的 'No such file'。
             raise PublishComposeError(f"片段文件已不在服务器上：{'、'.join(missing[:3])}")
 
+        original_audio = None
+        source_rel_path = str((job.request or {}).get("source_rel_path") or "")
+        if source_rel_path:
+            original_audio = settings.upload_media_path / source_rel_path
+            if not original_audio.is_file():
+                raise PublishComposeError(f"原片音源已不在服务器上：{original_audio}")
+
         # 临时目录开在媒体目录里面：同文件系统，登记时 shutil.move 是原子改名。
         with TemporaryDirectory(dir=settings.upload_media_path) as tmp:
             work_dir = Path(tmp)
             out_path = work_dir / "final.mp4"
             # 没有配音快照时返回 None，compose 走与以前完全一致的无声拼接路径。
             voiceover = await _synthesize_voiceover(db, job, work_dir, progress=report)
-            await compose(sources, out_path, voiceover=voiceover, progress=report)
+            compose_options = {"voiceover": voiceover, "progress": report}
+            if (job.request or {}).get("preserve_audio"):
+                compose_options["preserve_audio"] = True
+                compose_options["original_audio"] = original_audio
+            await compose(sources, out_path, **compose_options)
             # 登记这一步还要过文件头魔数与大小闸门：ffmpeg 真出了意外容器，
             # 这里会抛 MediaFileError，被下面同一档接住。
             await report(ComposeProgress("storing", 98, "正在校验并保存成片"))

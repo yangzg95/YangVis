@@ -428,8 +428,10 @@ def test_script_inputs_only_attach_the_sections_that_exist(db):
         "characters_note",
         "requirement_note",
         "brief_note",
+        "template_note",
         "max_shots",
     }
+    assert plain["template_note"] == ""
     assert plain["brief_note"] == "", "没改过的创作卡不该被当成用户前提带进去"
     assert plain["characters_note"] == "", "没选角色的项目不该带出角色段落"
 
@@ -1150,11 +1152,26 @@ def test_cancel_a_job_that_belongs_to_the_project(db):
     _shots(db, project.id, 1)
     job = service.render_frames(project.id, [])[0]
 
-    cancelled = asyncio.run(service.cancel_job(job.id))
+    cancelled = asyncio.run(service.cancel_job(project.id, job.id))
     db.expire_all()
 
     assert cancelled.status == JOB_CANCELLED
     assert service.shots_of(project.id)[0].image_job_id == job.id, "取消不改指针"
+
+
+def test_cancel_job_rejects_a_job_from_another_project(db):
+    project = _project(db)
+    other = _project(db, idea="另一个项目")
+    service = _service(db)
+    _image_model(db)
+    _shots(db, other.id, 1)
+    job = service.render_frames(other.id, [])[0]
+
+    with pytest.raises(LookupError, match="作业不存在"):
+        asyncio.run(service.cancel_job(project.id, job.id))
+
+    db.refresh(job)
+    assert job.status == JOB_QUEUED
 
 
 # ---- 片段入队 --------------------------------------------------------------
@@ -2770,6 +2787,340 @@ def test_business_rows_still_carry_no_status_column(db):
         columns = {column.name for column in model.__table__.columns}
         assert not {"status", "error_msg"} & columns, model.__tablename__
     assert not {"rel_path", "image_url"} & {column.name for column in VideoShot.__table__.columns}
+
+
+# ---- 模板重制与原片换脸 ------------------------------------------------------
+
+
+def _video_material(db, name: str = "模板.mp4", *, owner_id: int = OWNER):
+    return MaterialService(db, owner_id).add(store_material(owner_id, MP4), name)
+
+
+def _face_swap_model(db, *, tested: bool = True) -> ModelConfig:
+    config = ModelConfig(
+        owner_id=OWNER,
+        purpose=ModelPurpose.FACE_SWAP.value,
+        title="测试换脸服务",
+        model_name="face-model",
+        base_url="https://swap.example.com",
+        api_key_enc=encrypt("sk-face-test"),
+        is_default=True,
+        last_test_ok=tested,
+    )
+    db.add(config)
+    db.commit()
+    return config
+
+
+def _template_project(db, template, character, **overrides):
+    fields = {
+        "title": "模板重制",
+        "platform": "douyin",
+        "idea": "",
+        "duration_s": 15,
+        "requirement": "保留开场节奏，换成办公室场景",
+        "style": None,
+        "params": None,
+        "character_ids": [str(character.id)],
+        "creation_mode": "template_remake",
+        "template_material_id": template.id,
+        "start_run": False,
+    }
+    fields.update(overrides)
+    return _service(db).create_project(**fields)
+
+
+def _face_project(db, template, character, monkeypatch, *, duration: int = 12, **overrides):
+    monkeypatch.setattr(video_service, "probe_video_duration", lambda path: duration)
+    fields = {
+        "title": "原片换脸",
+        "platform": "douyin",
+        "idea": "",
+        "duration_s": None,
+        "requirement": None,
+        "style": None,
+        "params": {"tts_enabled": True, "generate_audio": True, "chain_clips": True},
+        "creation_mode": "face_swap",
+        "template_material_id": template.id,
+        "face_swap": {
+            "character_id": str(character.id),
+            "consent_confirmed": True,
+            "strength": 0.65,
+        },
+    }
+    fields.update(overrides)
+    return _service(db).create_project(**fields)
+
+
+def _succeed_job(db, job: MediaJob) -> None:
+    stored = media_store.store_blob(int((job.request or {}).get("project_id") or 1), MP4)
+    job.status = JOB_SUCCEEDED
+    job.rel_path = stored.rel_path
+    job.mime = stored.mime
+    job.file_size = stored.size
+    db.commit()
+
+
+def test_template_project_requires_owned_video_and_vision_config(db, monkeypatch):
+    character = _character(db)
+    foreign = _video_material(db, owner_id=OTHER)
+    image = _material(db)
+
+    with pytest.raises(ValueError, match="不存在"):
+        _template_project(db, foreign, character)
+    with pytest.raises(ValueError, match="模板必须是视频"):
+        _template_project(db, image, character)
+
+    config = db.scalar(select(ModelConfig).where(ModelConfig.purpose == ModelPurpose.CHAT.value))
+    with pytest.raises(ValueError, match="图片理解"):
+        _template_project(db, _video_material(db), character)
+
+    config.supports_vision = True
+    db.commit()
+    template = _video_material(db)
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "")
+    project = _template_project(db, template, character)
+    assert project.creation_mode == "template_remake"
+    assert project.template_analysis is None
+
+
+def test_template_script_inputs_and_clips_do_not_send_template_video(db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "")
+    config = db.scalar(select(ModelConfig).where(ModelConfig.purpose == ModelPurpose.CHAT.value))
+    config.supports_vision = True
+    db.commit()
+    template = _video_material(db)
+    character = _character(db, asset_id="asset-20260720211757-qnrdr")
+    project = _template_project(db, template, character)
+
+    assert _script_inputs(project)["template_note"].startswith("模板重制模式")
+    project.template_analysis = "开场先抛冲突，中段用近景推进，结尾回到人物。"
+    assert project.template_analysis in _script_inputs(project)["template_note"]
+
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+    assert run is None
+    started = _service(db).start_script(project.id)
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+    assert run is not None and project.template_analysis in run.inputs["template_note"]
+    assert started.idea
+
+    _video_model(db)
+    _rendered(db, project.id, 1)
+    job = _service(db).render_clips(project.id, [])[0]
+    assert all(item.get("rel_path") != template.rel_path for item in job.request["images"])
+    assert "@视频1" not in job.request["prompt"]
+    assert job.request["params"]["ratio"] == "9:16"
+
+
+def test_template_project_can_reference_previous_clip(db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    config = db.scalar(select(ModelConfig).where(ModelConfig.purpose == ModelPurpose.CHAT.value))
+    config.supports_vision = True
+    db.commit()
+    template = _video_material(db)
+    character = _character(db, asset_id="asset-20260720211757-qnrdr")
+    project = _template_project(db, template, character)
+    service = _service(db)
+    _video_model(db)
+    service.save_shots(project.id, [_shot({"gen_mode": MODE_REFERENCE})])
+    previous = _stored_clip(db, service, project.id)
+
+    job = service.render_clips(project.id, [], reference_previous=True)[0]
+    assert job.request["images"][-1] == {
+        "role": ROLE_REFERENCE_VIDEO,
+        "rel_path": previous.rel_path,
+    }
+    assert all(item.get("rel_path") != template.rel_path for item in job.request["images"])
+
+
+def test_template_analysis_is_cached_in_project(db, monkeypatch):
+    config = db.scalar(select(ModelConfig).where(ModelConfig.purpose == ModelPurpose.CHAT.value))
+    config.supports_vision = True
+    db.commit()
+    project = _template_project(db, _video_material(db), _character(db))
+    service = _service(db)
+    service.start_script(project.id)
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+    calls = []
+
+    async def analyze(model_config, path, requirement):
+        calls.append((model_config.id, path, requirement))
+        return "模板结构分析"
+
+    monkeypatch.setattr(video_service, "analyze_template", analyze)
+    asyncio.run(service._prepare_template_analysis(project, run))
+    asyncio.run(service._prepare_template_analysis(project, run))
+
+    assert len(calls) == 1
+    assert project.template_analysis == "模板结构分析"
+    assert run.inputs["template_note"].endswith("模板结构分析\n\n")
+
+
+def test_template_analysis_invalidates_when_requirement_changes(db):
+    config = db.scalar(select(ModelConfig).where(ModelConfig.purpose == ModelPurpose.CHAT.value))
+    config.supports_vision = True
+    db.commit()
+    project = _template_project(db, _video_material(db), _character(db))
+    project.template_analysis = "旧要求的分析"
+    db.commit()
+    service = _service(db)
+
+    service.update_project(project.id, requirement="保留节奏，改变场景")
+    db.refresh(project)
+    assert project.template_analysis is None
+
+    project.template_analysis = "新要求的分析"
+    db.commit()
+    service.start_script(project.id, requirement="保留节奏，改变人物")
+    db.refresh(project)
+    assert project.template_analysis is None
+    assert project.requirement == "保留节奏，改变人物"
+
+
+def test_face_project_autoqueues_preview_without_script_or_tts(db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _face_swap_model(db)
+    template = _video_material(db)
+    character = _character(db)
+    project = _face_project(db, template, character, monkeypatch)
+
+    rows = _service(db).shots_of(project.id)
+    assert len(rows) == 1 and rows[0].duration_s == 12
+    assert project.character_ids == [str(character.id)]
+    assert project.params["tts_enabled"] is False
+    assert project.params["generate_audio"] is False
+    assert project.params["chain_clips"] is False
+    assert db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id))) is None
+
+    detail = _service(db).to_detail(project)
+    assert detail.template_url == f"/uploads/{template.rel_path}"
+    assert detail.face_swap.source_duration_s == 12
+    preview = detail.face_swap.preview_job
+    assert preview.status == JOB_QUEUED
+    assert db.get(MediaJob, preview.id).provider == "faceswap"
+    assert rows[0].video_job_id == preview.id
+    job = db.get(MediaJob, preview.id)
+    assert job.request["duration_s"] == 3
+    assert job.request["strength"] == 0.65
+    assert job.request["source_url"].startswith("https://media.example.com/uploads/materials/")
+    assert job.request["target_url"].startswith("https://media.example.com/uploads/characters/")
+
+
+def test_face_project_creation_cleans_up_when_preview_enqueue_fails(db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _face_swap_model(db)
+    template = _video_material(db)
+    character = _character(db)
+
+    def fail_enqueue(self, project_id, *, preview):
+        raise RuntimeError("入队失败")
+
+    monkeypatch.setattr(video_service.VideoService, "render_face_swap", fail_enqueue)
+    with pytest.raises(RuntimeError, match="入队失败"):
+        _face_project(db, template, character, monkeypatch)
+
+    assert db.scalar(select(func.count(VideoProject.id))) == 0
+    assert db.scalar(select(func.count(VideoShot.id))) == 0
+    assert db.scalar(select(func.count(MediaJob.id))) == 0
+
+
+def test_face_project_creation_rolls_back_when_commit_fails(db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _face_swap_model(db)
+    template = _video_material(db)
+    character = _character(db)
+
+    def fail_commit():
+        raise RuntimeError("提交失败")
+
+    monkeypatch.setattr(db, "commit", fail_commit)
+    with pytest.raises(RuntimeError, match="提交失败"):
+        _face_project(db, template, character, monkeypatch)
+
+    assert db.scalar(select(func.count(VideoProject.id))) == 0
+    assert db.scalar(select(func.count(VideoShot.id))) == 0
+    assert db.scalar(select(func.count(MediaJob.id))) == 0
+
+
+def test_face_project_requires_consent_config_and_short_source(db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    template = _video_material(db)
+    character = _character(db)
+
+    with pytest.raises(ValueError, match="尚未配置换脸服务"):
+        _face_project(db, template, character, monkeypatch)
+    _face_swap_model(db, tested=False)
+    with pytest.raises(ValueError, match="连通性测试"):
+        _face_project(db, template, character, monkeypatch)
+    config = db.scalar(select(ModelConfig).where(ModelConfig.purpose == ModelPurpose.FACE_SWAP.value))
+    config.last_test_ok = True
+    db.commit()
+
+    with pytest.raises(ValueError, match="本人授权"):
+        _face_project(
+            db,
+            template,
+            character,
+            monkeypatch,
+            face_swap={"character_id": str(character.id), "consent_confirmed": False},
+        )
+    with pytest.raises(ValueError, match="60 秒"):
+        _face_project(db, template, character, monkeypatch, duration=61)
+
+
+def test_face_full_requires_successful_preview_and_preview_cannot_compose(db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _face_swap_model(db)
+    template = _video_material(db)
+    character = _character(db)
+    project = _face_project(db, template, character, monkeypatch)
+    service = _service(db)
+
+    with pytest.raises(ValueError, match="已有换脸作业"):
+        service.render_face_swap(project.id, preview=False)
+    preview = service.to_detail(project).face_swap.preview_job
+    db.get(MediaJob, preview.id).status = JOB_CANCELLED
+    db.commit()
+    with pytest.raises(ValueError, match="先完成 3 秒试换"):
+        service.render_face_swap(project.id, preview=False)
+    with pytest.raises(ValueError, match="3 秒试换"):
+        service.compose_publish(project.id)
+
+    _succeed_job(db, db.get(MediaJob, preview.id))
+    full = service.render_face_swap(project.id, preview=False)
+    assert full.request["duration_s"] == 12 and full.request["preview"] is False
+    assert full.id != preview.id
+
+    _succeed_job(db, full)
+    service.update_project(project.id, params={"tts_enabled": True, "generate_audio": True, "chain_clips": True})
+    service.shots_of(project.id)[0].dialogue = "旧数据里残留的台词"
+    db.commit()
+    publish = service.compose_publish(project.id)
+    assert project.params["tts_enabled"] is False
+    assert publish.request["preserve_audio"] is True
+    assert publish.request["source_rel_path"] == template.rel_path
+    assert publish.request["sources"] == [full.rel_path]
+    assert "tts" not in publish.request
+    detail = service.to_detail(project)
+    assert detail.face_swap.preview_job.status == JOB_SUCCEEDED
+    assert detail.face_swap.full_job.status == JOB_SUCCEEDED
+
+
+def test_face_http_render_rejects_duplicate_and_returns_latest_jobs(client, db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _face_swap_model(db)
+    template = _video_material(db)
+    character = _character(db)
+    project = _face_project(db, template, character, monkeypatch)
+
+    response = client.post(f"/api/office/videos/{project.id}/face-swap", json={"preview": True})
+    assert response.status_code == 200
+    assert "已有换脸作业" in response.json()["message"]
+
+    detail = client.get(f"/api/office/videos/{project.id}").json()["data"]
+    assert detail["creation_mode"] == "face_swap"
+    assert detail["face_swap"]["preview_job"]["status"] == "queued"
+    assert detail["face_swap"]["full_job"] is None
 
 
 

@@ -71,6 +71,7 @@
             <a-radio-button value="image">图片</a-radio-button>
             <a-radio-button value="video">视频</a-radio-button>
             <a-radio-button value="tts">语音</a-radio-button>
+            <a-radio-button value="face_swap">换脸</a-radio-button>
           </a-radio-group>
           <a-button type="primary" @click="openCreate()">
             <PlusOutlined /> 新增模型
@@ -499,10 +500,11 @@
             <a-radio-button value="image">图片</a-radio-button>
             <a-radio-button value="video">视频</a-radio-button>
             <a-radio-button value="tts">语音</a-radio-button>
+            <a-radio-button value="face_swap">换脸</a-radio-button>
           </a-radio-group>
           <div class="hint">
             对话模型用于生成回答；向量模型用于知识库检索；图片与视频两档给短视频出首帧、出片；
-            语音档给短视频成片做 TTS 配音。五类各配各的，互不顶替。
+            语音档给短视频成片做 TTS 配音；换脸接入独立的通用 HTTP 服务。六类各配各的，互不顶替。
             <template v-if="isImageVideoPurpose">
               它们走的不是 OpenAI 兼容接口，而是火山方舟自己的视觉模型端点，但地址 / 密钥的填法一样。
             </template>
@@ -511,6 +513,10 @@
               JSON 行流）与 OpenAI 兼容的 /audio/speech 两种协议，按模型地址自动识别；
               连通性测试会真合成一句两字短音频（极少量计费），同时验通密钥、资源与默认音色。
             </template>
+          </div>
+          <div v-if="modal.form.purpose === 'face_swap'" class="hint">
+            换脸不是方舟模型：填写通用 HTTP 服务的 Base URL、Bearer API Key 与模型标识。
+            测试只请求 /v1/health，不提交换脸任务、不产生换脸计费。
           </div>
           <div v-if="isImageVideoPurpose" class="hint">
             图片与视频各限 2 个在途作业：方舟个人用户账号级只有 3 个并发位子，两档共用，所以两边都留了余量。
@@ -526,7 +532,11 @@
             :options="arkModelOptions"
             placeholder="方舟 Model ID，例如 doubao-seedream-5-0-pro-260128"
           />
-          <a-input v-else v-model:value="modal.form.model_name" placeholder="例如：gpt-4o-mini" />
+          <a-input
+            v-else
+            v-model:value="modal.form.model_name"
+            :placeholder="modal.form.purpose === 'face_swap' ? 'default' : '例如：gpt-4o-mini'"
+          />
           <div class="hint">
             <template v-if="isImageVideoPurpose">
               下拉里是模型系列名，方舟实际要的是控制台里那条部署 / 接入点的 ID（模型名 ≠ Model ID，
@@ -537,6 +547,9 @@
               Agent Plan 套餐协议下请求体没有 model 字段，模型由请求头 X-Api-Resource-Id 指定，
               这里填资源 ID（seed-tts-2.0）仅作记录与日志展示。「测试」会真合成一句短音频，
               密钥、资源与默认音色一次验全，但会产生极少量计费。
+            </template>
+            <template v-else-if="modal.form.purpose === 'face_swap'">
+              填换脸服务要求的模型标识，通常为 default；随换脸请求原样发送。
             </template>
             <template v-else>
               填服务商要求的模型标识。部分服务商此处要求填部署 / 接入点 ID 而非模型名，填错会导致调用全部失败，保存后请用「测试」验证。
@@ -563,22 +576,26 @@
               https://ark.cn-beijing.volces.com/api/v3；挂在套餐或网关下时前缀不同（例如
               /api/plan/v3），照服务商文档填。
             </template>
+            <template v-else-if="modal.form.purpose === 'face_swap'">
+              Base URL 填到 /v1；也可填完整 /v1/swap，保存时会归一为 /v1。
+              系统按通用协议调用 /v1/swap、/v1/tasks/{id}，测试只读 /v1/health。
+            </template>
             <template v-else>
               兼容 OpenAI 协议的服务地址，通常以 /v1 结尾（火山方舟：https://ark.cn-beijing.volces.com/api/v3）。
             </template>
             要从 https:// 开始写（漏了协议保存时自动补）；从控制台整段复制来的地址如果多带了接口路径，
             例如 /chat/completions，保存时也会去掉，只留到版本号那一层。
-            <template v-if="modal.form.purpose !== 'tts'">
+            <template v-if="modal.form.purpose !== 'tts' && modal.form.purpose !== 'face_swap'">
               注意：Coding Plan、Agent Plan 等套餐仅限厂商官方工具内使用，其 key 不能在此配置
               （API 调用有封号风险），请使用按量付费的 key。语音模型是例外：openspeech 套餐端点
               官方就要求用 Agent Plan 专属 Key 调 HTTP 接口。
             </template>
           </div>
         </a-form-item>
-        <a-form-item label="密钥">
+        <a-form-item :label="modal.form.purpose === 'face_swap' ? 'Bearer API Key' : '密钥'">
           <a-input-password
             v-model:value="modal.form.api_key"
-            :placeholder="modal.editing ? '留空则不修改已保存的密钥' : 'sk-...'"
+            :placeholder="modal.editing ? '留空则不修改已保存的密钥' : modal.form.purpose === 'face_swap' ? '换脸服务的 API Key' : 'sk-...'"
             autocomplete="off"
           />
         </a-form-item>
@@ -691,6 +708,7 @@ const status = ref<ReadinessStatus>({
   image: { ready: false, model: null, config_id: null },
   video: { ready: false, model: null, config_id: null },
   tts: { ready: false, model: null, config_id: null },
+  face_swap: { ready: false, model: null, config_id: null },
   kb: { status: 'uninitialized', doc_count: 0, chunk_count: 0, model_mismatch: false },
 })
 
@@ -700,6 +718,7 @@ const PURPOSE_LABELS: Record<ModelPurpose, string> = {
   image: '图片',
   video: '视频',
   tts: '语音',
+  face_swap: '换脸',
 }
 
 const PURPOSE_COLORS: Record<ModelPurpose, string> = {
@@ -708,6 +727,7 @@ const PURPOSE_COLORS: Record<ModelPurpose, string> = {
   image: 'cyan',
   video: 'geekblue',
   tts: 'orange',
+  face_swap: 'magenta',
 }
 
 /**
@@ -808,6 +828,7 @@ const arkModelOptions = computed(() =>
 const baseUrlPlaceholder = computed(() => {
   if (modal.form.purpose === 'tts') return OPENSPEECH_TTS_URL
   if (modal.form.purpose === 'image' || modal.form.purpose === 'video') return ARK_BASE_URL
+  if (modal.form.purpose === 'face_swap') return 'https://faceswap.example.com/v1'
   return 'https://api.openai.com/v1'
 })
 

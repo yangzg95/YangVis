@@ -11,7 +11,7 @@ import { request } from './http'
  * 用途分开独立配置：image / video 走火山方舟自己的媒体端点；tts 走方舟 OpenAI 兼容
  * 的 /audio/speech。凭证形状一模一样（base_url + model + api_key），复用同一张表。
  */
-export type ModelPurpose = 'chat' | 'embedding' | 'image' | 'video' | 'tts'
+export type ModelPurpose = 'chat' | 'embedding' | 'image' | 'video' | 'tts' | 'face_swap'
 
 /** 思维链：auto 上游发了才展示；on 带额外参数并要求展示；off 一律不展示。 */
 export type ReasoningMode = 'auto' | 'on' | 'off'
@@ -68,6 +68,7 @@ export interface PurposeStatus {
   ready: boolean
   model: string | null
   config_id: number | null
+  supports_vision?: boolean
 }
 
 export interface ReadinessStatus {
@@ -78,6 +79,8 @@ export interface ReadinessStatus {
   video: PurposeStatus
   /** 配音是可选能力，不参与短视频页面准入，只在工作台的配音开关处给提示。 */
   tts: PurposeStatus
+  /** 原片换脸是可配置的独立 HTTP 服务，不参与普通模板重制的准入门槛。 */
+  face_swap: PurposeStatus
   kb: {
     status: string
     doc_count: number
