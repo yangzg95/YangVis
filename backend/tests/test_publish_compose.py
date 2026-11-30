@@ -337,6 +337,30 @@ def test_compose_enqueues_ordered_sources_and_publish_snapshot(db):
     assert job.request["tags"] == ["复盘", "职场"]
 
 
+def test_compose_native_audio_is_snapshotted(db):
+    project = _project(db)
+    _all_clips_ready(db, project.id)
+    _service(db).update_project(
+        project.id, params={"generate_audio": True, "tts_enabled": False}
+    )
+
+    job = _service(db).compose_publish(project.id)
+
+    assert job.request["native_audio"] is True
+    assert "tts" not in job.request
+
+
+def test_compose_rejects_native_audio_with_tts(db):
+    project = _project(db)
+    _all_clips_ready(db, project.id)
+    _service(db).update_project(
+        project.id, params={"generate_audio": True, "tts_enabled": True}
+    )
+
+    with pytest.raises(ValueError, match="只能选一种"):
+        _service(db).compose_publish(project.id)
+
+
 def test_compose_refuses_a_second_active_job(db):
     project = _project(db)
     _all_clips_ready(db, project.id)
@@ -410,6 +434,30 @@ def test_runner_composes_registers_and_succeeds(db, media_dir, monkeypatch):
     assert detail.publish_job.url.endswith(done.rel_path)
     assert detail.publish_job.progress is not None
     assert detail.publish_job.progress.percent == 100
+
+
+def test_runner_forwards_native_audio_snapshot(db, monkeypatch):
+    project = _project(db)
+    _all_clips_ready(db, project.id)
+    _service(db).update_project(
+        project.id, params={"generate_audio": True, "tts_enabled": False}
+    )
+    job = _service(db).compose_publish(project.id)
+    captured: dict = {}
+
+    async def fake_compose(
+        sources, out_path, voiceover=None, *, progress=None, native_audio=False
+    ):
+        captured["native_audio"] = native_audio
+        captured["voiceover"] = voiceover
+        out_path.write_bytes(MP4)
+
+    monkeypatch.setattr(runner, "compose", fake_compose)
+
+    asyncio.run(runner.run_publish_job(db, job.id))
+
+    assert captured == {"native_audio": True, "voiceover": None}
+    assert db.get(PublishJob, job.id).status == PUBLISH_SUCCEEDED
 
 
 def test_runner_marks_failure_instead_of_raising(db, monkeypatch):
@@ -692,6 +740,67 @@ def test_compose_preserve_audio_muxes_original_track_without_reencoding_video(
     assert args[args.index("-c:v") + 1] == "copy"
     assert args[args.index("-c:a") + 1] == "aac"
     assert "-shortest" not in args and "-filter_complex" not in args
+
+
+def test_compose_native_audio_preserves_audio_and_skips_styled_filters(
+    tmp_path, monkeypatch, fake_ffmpeg
+):
+    sources = [tmp_path / "a.mp4", tmp_path / "b.mp4"]
+    for path in sources:
+        path.write_bytes(MP4)
+    out = tmp_path / "final.mp4"
+    invoked: list[list[str]] = []
+
+    async def fake_has_audio(exe, path):
+        return True
+
+    async def fake_duration(exe, path):
+        return 4.0
+
+    async def fake_run(args, **kwargs):
+        invoked.append(list(args))
+        Path(args[-1]).write_bytes(MP4)
+        return 0, ""
+
+    monkeypatch.setattr(composer, "probe_has_audio", fake_has_audio)
+    monkeypatch.setattr(composer, "probe_duration", fake_duration)
+    monkeypatch.setattr(composer, "_run_ffmpeg", fake_run)
+
+    asyncio.run(composer.compose(sources, out, native_audio=True))
+
+    assert out.is_file() and len(invoked) == 1
+    args = invoked[0]
+    assert args[args.index("-c:v") + 1] == "libx264"
+    assert args[args.index("-c:a") + 1] == "aac"
+    assert args[args.index("-ar") + 1] == "44100"
+    assert args[args.index("-ac") + 1] == "2"
+    assert "-an" not in args
+    assert "-filter_complex" not in args, "原生音画不能再走 zoompan/fade 的无声滤镜图"
+
+
+def test_compose_native_audio_rejects_a_silent_source(tmp_path, monkeypatch, fake_ffmpeg):
+    source = tmp_path / "silent.mp4"
+    source.write_bytes(MP4)
+
+    async def fake_has_audio(exe, path):
+        return False
+
+    monkeypatch.setattr(composer, "probe_has_audio", fake_has_audio)
+
+    with pytest.raises(PublishComposeError, match="没有音轨"):
+        asyncio.run(composer.compose([source], tmp_path / "final.mp4", native_audio=True))
+
+
+def test_compose_native_audio_rejects_external_voiceover(tmp_path, fake_ffmpeg):
+    source = tmp_path / "native.mp4"
+    source.write_bytes(MP4)
+
+    with pytest.raises(PublishComposeError, match="不能同时合成"):
+        asyncio.run(
+            composer.compose(
+                [source], tmp_path / "final.mp4", VoiceoverPlan([]), native_audio=True
+            )
+        )
 
 
 def test_compose_falls_back_to_reencode_then_succeeds(

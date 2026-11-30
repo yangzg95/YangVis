@@ -10,8 +10,8 @@ FreeType」是同一种取舍。
 * 同一型号、同一档参数渲出来的片段，编码/分辨率/帧率一致，concat demuxer 直接封装
   即可，**无损且只要几秒**，这是「不设转场」时的路径；
 * 片段参数不一致（混过型号、混过分辨率）时直拼会被 ffmpeg 拒掉，回退到 libx264
-  统一重编码。视频片段本身不带音轨（方舟侧 ``generate_audio`` 显式关着），回退档
-  ``-an``，不让编码器自己造一条静音轨。
+  统一重编码；普通/TTS 模式回退档 ``-an``，不让编码器自己造一条静音轨；
+* 模型原生声音模式不经过这里的无声拼接，见下方独立说明。
 
 默认走的是第三条路 :func:`_concat_styled`（``VIDEO_TRANSITION_S`` / ``VIDEO_MOTION_ZOOM``
 任一非 0 时）：每个镜头边界淡出到黑再淡入、每镜匀速递进一小圈，然后一次性重编码。
@@ -19,6 +19,10 @@ FreeType」是同一种取舍。
 观感问题——镜头之间单帧突变、以及片段后半段趋近静止（30 秒样片里 82% 的帧几乎不动）
 ——不再依赖模型是否肯动。交叉溶解要 ``xfade``，那是 FFmpeg 4.3 才有的滤镜，线上
 imageio-ffmpeg 0.5.1 自带 4.2.2，所以只用 ``fade``/``zoompan`` 这类老滤镜。
+
+``generate_audio=True`` 的原生声音片走独立路径：先确认每镜确有音轨，再沿用 concat
+镜头顺序统一重编码 H.264/AAC。它跳过画面转场与缓推，不改片段内部时序、不提前声音，
+也不与外部 TTS 叠加；否则既会破坏口型同步，又可能把原生音轨直接丢掉。
 
 配音（TTS）是叠在视频拼接**之后**的第三段：每句台词已经按镜头单独合成成 mp3，
 本模块把它们按镜头槽位补齐/截短后依次拼接（``concat``），说太长的句子先加速
@@ -51,6 +55,7 @@ _STERR_TAIL = 400
 # ffmpeg -i 的 stderr 里时长行形状：「Duration: 00:00:05.04, start: 0.000000, ...」。
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 # Stream 行里的画面尺寸：「..., yuv420p, 1280x720 [SAR 1:1 DAR 16:9], 24 fps, ...」。
+_AUDIO_STREAM_RE = re.compile(r"Stream .*Audio:")
 _SIZE_RE = re.compile(r"Video:.*?(\d{2,5})x(\d{2,5})")
 # 实测比槽位长这一点点以内不加速：帧级误差不值得为它挂一个 atempo 滤镜。
 _SLOT_TOLERANCE_S = 0.05
@@ -282,8 +287,15 @@ def _copy_args(exe: str, list_file: Path, out_path: Path) -> list[str]:
     ]
 
 
-def _reencode_args(exe: str, list_file: Path, out_path: Path) -> list[str]:
-    """回退档：参数不一致时统一重编成抖音收的 H.264 / yuv420p。"""
+def _reencode_args(
+    exe: str, list_file: Path, out_path: Path, *, native_audio: bool = False
+) -> list[str]:
+    """回退档统一重编码；原生声音档保留音轨，普通无声档仍显式 ``-an``。"""
+    audio_args = (
+        ["-c:a", "aac", "-b:a", _AUDIO_BITRATE, "-ar", "44100", "-ac", "2"]
+        if native_audio
+        else ["-an"]
+    )
     return [
         exe,
         "-nostdin",
@@ -303,9 +315,8 @@ def _reencode_args(exe: str, list_file: Path, out_path: Path) -> list[str]:
         "veryfast",
         "-pix_fmt",
         "yuv420p",
-        # 片段没有可用音轨：直拼失败时各片段口径本来就对不上，统一不要声音，
-        # 配音在后续混音阶段单独装配，不在这里造静音轨。
-        "-an",
+        # 无声档继续保持历史契约；原生声音档统一 AAC/采样率/声道，不叠任何外部 TTS。
+        *audio_args,
         "-movflags",
         "+faststart",
         str(out_path),
@@ -474,6 +485,58 @@ async def probe_size(exe: str, path: Path) -> tuple[int, int]:
             f"ffmpeg 读不到画面尺寸（{path.name}），无法统一各镜的拼接画幅"
         )
     return int(match.group(1)), int(match.group(2))
+
+
+async def probe_has_audio(exe: str, path: Path) -> bool:
+    """原生声音合成前的硬门槛：每个片段都必须真的带一条音轨。"""
+    _, stderr = await _run_ffmpeg(
+        [exe, "-nostdin", "-hide_banner", "-i", str(path)], stage="原生音轨探测"
+    )
+    return _AUDIO_STREAM_RE.search(stderr) is not None
+
+
+async def _concat_native(
+    exe: str,
+    sources: Sequence[Path],
+    list_file: Path,
+    out_path: Path,
+    *,
+    progress: ProgressCallback | None = None,
+    percent_range: tuple[int, int] = (5, 92),
+) -> None:
+    """保留模型原声地拼片段：不做画面滤镜，统一重编码音视频。
+
+    原生音频已经在每条片段内部与口型对齐，不能再走 ``zoompan/fade + -an`` 的
+    无声中间片。这里沿用 concat demuxer 的镜头顺序，直接重编码成统一 H.264/AAC；
+    声音不提前、不后移，也不叠外部 TTS。
+    """
+    start, end = percent_range
+    count = len(sources)
+    detail = f"正在拼接 {count} 个片段（保留模型原声）"
+    await _emit(progress, ComposeProgress("reencode", start, detail, 0, count))
+    durations: list[float] = []
+    for path in sources:
+        if not await probe_has_audio(exe, path):
+            raise PublishComposeError(
+                f"原生声音模式要求每个片段都有音轨：{path.name} 没有音轨，"
+                "请重渲该镜，或关闭「片段自带音频」后再合成"
+            )
+        durations.append(await probe_duration(exe, path))
+    code, stderr = await _run_ffmpeg(
+        _reencode_args(exe, list_file, out_path, native_audio=True),
+        stage="原生音画拼接",
+        duration_s=sum(durations),
+        on_progress=(
+            lambda fraction: _emit(
+                progress,
+                ComposeProgress("reencode", _stage_percent(start, end, fraction), detail, count, count),
+            )
+        ) if progress is not None else None,
+    )
+    if code != 0 or not _output_ok(out_path):
+        detail_error = stderr.strip()[-_STERR_TAIL:] or f"退出码 {code}"
+        raise PublishComposeError(f"ffmpeg 原生音画拼接失败：{detail_error}")
+    logger.info("ffmpeg native audio concat ok: clips=%s out=%s", count, out_path.name)
 
 
 def _styled_filter(
@@ -880,15 +943,20 @@ async def compose(
     progress: ProgressCallback | None = None,
     preserve_audio: bool = False,
     original_audio: Path | None = None,
+    native_audio: bool = False,
 ) -> None:
     """把 ``sources`` 按顺序合成到 ``out_path``；失败抛 :class:`PublishComposeError`。
 
     清单文件写在 ``out_path`` 同目录（调用方给的是临时目录），不污染媒体目录。
-    带 ``voiceover`` 时走三段式：无声拼接 → 配音混音 → 音视频封装；不带时与以前
-    完全一致（直拼或重编码，产物无音轨）。
+    带 ``voiceover`` 时走三段式：无声拼接 → 配音混音 → 音视频封装；不带时普通项目
+    保持原行为，``native_audio=True`` 则走保留模型音轨的独立重编码路径。
     """
     if not sources:
         raise PublishComposeError("没有可合成的片段")
+    if native_audio and voiceover is not None:
+        raise PublishComposeError("模型原声与外部 TTS 不能同时合成，请只保留一种人声来源")
+    if native_audio and preserve_audio:
+        raise PublishComposeError("模型原声拼接与原片换脸保留音轨是两条独立路径")
     if preserve_audio:
         if voiceover is not None or len(sources) != 1:
             raise PublishComposeError("保留原声只支持一条换脸全片，且不能叠加 TTS")
@@ -944,14 +1012,19 @@ async def compose(
     write_concat_list(sources, list_file)
 
     if voiceover is None:
-        await _concat_video(
-            exe,
-            sources,
-            list_file,
-            out_path,
-            progress=progress,
-            percent_range=(5, 92),
-        )
+        if native_audio:
+            await _concat_native(
+                exe, sources, list_file, out_path, progress=progress, percent_range=(5, 92)
+            )
+        else:
+            await _concat_video(
+                exe,
+                sources,
+                list_file,
+                out_path,
+                progress=progress,
+                percent_range=(5, 92),
+            )
         return
 
     # 配音链路先落无声中间片：视频流只编/拷一次，最后封装是纯 remux，失败也能

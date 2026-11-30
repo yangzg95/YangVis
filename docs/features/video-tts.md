@@ -1,8 +1,9 @@
 # 短视频 TTS 配音（方舟 /audio/speech + ffmpeg 时间轴混音）
 
 成片合成时可选叠一条 TTS 配音轨：按每一镜的「台词」逐句语音合成，按镜头时间轴摆位、
-混成一条 AAC 封进成片。视频片段本身始终静音——人声只有 TTS 一个来源，模型自带音频
-（`generate_audio`）继续保持关闭，两套人声不会打架。
+混成一条 AAC 封进成片。本文描述的是 `generate_audio=False` 的外部 TTS 链路：视频片段静音，
+人声只有 TTS 一个来源。若使用模型原生音视频，请见 [video-native-audio.md](video-native-audio.md)；
+原生声音与 TTS 在成片入队时互斥，不会叠成两条人声。
 
 整体仍是这个项目一贯的分工：**AI 只生成素材，程序负责装配**。LLM 写台词、方舟 TTS
 出语音、ffmpeg 负责所有拼接，没有任何一个模型端到端产成片。

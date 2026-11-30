@@ -238,9 +238,11 @@ async def run_publish_job(db: Session, job_id: int) -> None:
         with TemporaryDirectory(dir=settings.upload_media_path) as tmp:
             work_dir = Path(tmp)
             out_path = work_dir / "final.mp4"
-            # 没有配音快照时返回 None，compose 走与以前完全一致的无声拼接路径。
+            # 没有配音快照时返回 None：原生声音快照走原声拼接，其余保持旧无声路径。
             voiceover = await _synthesize_voiceover(db, job, work_dir, progress=report)
             compose_options = {"voiceover": voiceover, "progress": report}
+            if (job.request or {}).get("native_audio"):
+                compose_options["native_audio"] = True
             if (job.request or {}).get("preserve_audio"):
                 compose_options["preserve_audio"] = True
                 compose_options["original_audio"] = original_audio

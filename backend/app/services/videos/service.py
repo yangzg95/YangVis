@@ -1810,6 +1810,13 @@ class VideoService:
         cover = self._cover_jobs([project_id]).get(str(project_id))
         publish = project.publish or {}
         candidates = list(publish.get("title_candidates") or [])
+        # 原生音视频与后叠 TTS 是两种人声来源。旧链路会剥掉模型音轨，二者同时开
+        # 看似只有 TTS；保留原声后若还叠加就会成为双重人声，所以在入队前明确拒绝。
+        native_audio = project.creation_mode != "face_swap" and bool(
+            (project.params or {}).get("generate_audio")
+        )
+        if native_audio and (project.params or {}).get("tts_enabled"):
+            raise ValueError("「片段自带音频」与「TTS 配音」只能选一种，请关闭其中一项再合成")
         # 配音门槛放在片段闸门之后：先保证「有片可拼」，再谈声音配置。
         tts_snapshot = self._tts_snapshot(
             project, included if is_draft else rows, start_offsets
@@ -1820,6 +1827,9 @@ class VideoService:
             "tags": [str(tag) for tag in (publish.get("tags") or [])][:8],
             "cover": cover.rel_path if cover else "",
         }
+        if native_audio:
+            # 与 sources 同属入队快照：runner 据此保留片段自己的音轨，不回查项目开关。
+            request["native_audio"] = True
         if is_draft:
             # 留痕：这条成片少了哪几镜，回头排查对得上号。
             request["skipped_shots"] = missing
