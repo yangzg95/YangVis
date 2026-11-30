@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -32,6 +33,7 @@ from app.timeutil import db_now
 
 OWNER = 1
 MP4 = b"\x00\x00\x00\x18ftypmp42" + b"0" * 32
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
 LONG_URL = "https://cdn.example.com/output.mp4?signature=" + "x" * 3000
 
 
@@ -151,6 +153,23 @@ def test_poll_parses_output_and_error(config, upstream):
     assert (task.error_code, task.error_message) == ("NoFace", "未检测到人脸")
 
 
+def test_generic_poll_preserves_provider_specific_failure_body(config, upstream):
+    upstream.route(
+        "GET",
+        "/v1/tasks/task-9",
+        {
+            "success": False,
+            "task_id": "task-9",
+            "status": "failed",
+            "error": {"code": "NoFace", "message": "未检测到人脸"},
+        },
+    )
+
+    task = asyncio.run(faceswap.poll(config, "task-9"))
+
+    assert (task.status, task.error_code) == (JOB_FAILED, "NoFace")
+
+
 def test_cancel_and_read_only_probe(config, upstream):
     upstream.route("POST", "/v1/tasks/task-9/cancel", {"status": "cancelled"})
     upstream.route("GET", "/v1/health", {"status": "ok"})
@@ -164,6 +183,177 @@ def test_cancel_and_read_only_probe(config, upstream):
         ("GET", "/v1/health"),
     ]
     assert upstream.body() == {}
+
+
+@pytest.fixture()
+def volc_config() -> ModelConfig:
+    return ModelConfig(
+        owner_id=OWNER,
+        purpose=ModelPurpose.FACE_SWAP.value,
+        title="火山 AI MediaKit",
+        model_name="default",
+        base_url="https://mediakit.cn-beijing.volces.com/api/v1",
+        api_key_enc=encrypt("sk-volc-test"),
+        is_default=True,
+        last_test_ok=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "base_url,expected",
+    [
+        ("https://mediakit.cn-beijing.volces.com/api/v1", True),
+        ("https://mediakit.cn-beijing.volces.com/api/v1/", True),
+        ("https://mediakit.cn-beijing.volces.com/api/v1/tools/face-swap-video", False),
+        ("https://mediakit.cn-beijing.volces.com/api/v2", False),
+        ("https://mediakit.cn-beijing.volces.com.example.com/api/v1", False),
+        ("https://swap.example.com/api/v1", False),
+        ("http://[", False),
+    ],
+)
+def test_volcengine_detection_requires_exact_host_and_base_path(base_url, expected):
+    assert faceswap.is_volcengine(ModelConfig(base_url=base_url)) is expected
+
+
+def test_volcengine_submit_maps_payload_without_generic_fields(volc_config, upstream):
+    upstream.route(
+        "POST",
+        "/api/v1/tools/face-swap-video",
+        {"success": True, "task_id": "amk-tool-face-swap-video-1"},
+    )
+    task = asyncio.run(
+        faceswap.submit(
+            volc_config,
+            model="ignored",
+            source_url="https://media/source.mp4",
+            target_url="https://media/face.jpg",
+            start_s=9,
+            duration_s=3,
+            strength=0.65,
+            idempotency_key="stable-key",
+        )
+    )
+    assert upstream.body() == {
+        "video_url": "https://media/source.mp4",
+        "face_mappings": [{"target_face_url": "https://media/face.jpg"}],
+        "client_token": "stable-key",
+    }
+    assert upstream.requests[0].headers["Authorization"] == "Bearer sk-volc-test"
+    assert (task.task_id, task.status) == ("amk-tool-face-swap-video-1", JOB_QUEUED)
+
+
+def test_volcengine_http_200_business_error_is_not_a_task(volc_config, upstream):
+    upstream.route(
+        "POST",
+        "/api/v1/tools/face-swap-video",
+        {
+            "success": False,
+            "error": {
+                "code": "InvalidParameter",
+                "message": "Parameter `video_url` is required.",
+                "param": "video_url",
+            },
+        },
+    )
+    with pytest.raises(faceswap.FaceSwapError) as caught:
+        asyncio.run(
+            faceswap.submit(
+                volc_config, model="default", source_url="", target_url="face", idempotency_key="k"
+            )
+        )
+    assert caught.value.code == "InvalidParameter"
+    assert "video_url" in str(caught.value)
+
+
+def test_volcengine_poll_reads_nested_result_and_task_error(volc_config, upstream):
+    upstream.route(
+        "GET",
+        "/api/v1/tasks/task-9",
+        {
+            "success": True,
+            "task_id": "task-9",
+            "status": "completed",
+            "result": {"video_url": LONG_URL, "duration": 3.0},
+        },
+        {
+            "success": True,
+            "task_id": "task-9",
+            "status": "failed",
+            "error": {"code": "NoFace", "message": "未检测到人脸"},
+        },
+    )
+    task = asyncio.run(faceswap.poll(volc_config, "task-9"))
+    assert (task.status, task.output_url) == (JOB_SUCCEEDED, LONG_URL)
+    task = asyncio.run(faceswap.poll(volc_config, "task-9"))
+    assert (task.error_code, task.error_message) == ("NoFace", "未检测到人脸")
+
+
+def test_volcengine_cancel_uses_batch_terminate(volc_config, upstream):
+    upstream.route(
+        "POST",
+        "/api/v1/tasks/terminate",
+        {"success": True, "result": {"terminated_tasks": [{"task_id": "task-9"}]}},
+    )
+    asyncio.run(faceswap.cancel(volc_config, "task-9"))
+    assert upstream.body() == {"task_ids": ["task-9"]}
+
+
+def test_volcengine_cancel_surfaces_nested_failure_reason(volc_config, upstream):
+    upstream.route(
+        "POST",
+        "/api/v1/tasks/terminate",
+        {
+            "success": True,
+            "result": {
+                "terminate_failed_tasks": [
+                    {
+                        "task_id": "task-running",
+                        "error": {"code": "TaskStatusConflict", "message": "任务正在运行"},
+                    }
+                ]
+            },
+        },
+    )
+
+    with pytest.raises(faceswap.FaceSwapError) as caught:
+        asyncio.run(faceswap.cancel(volc_config, "task-running"))
+
+    assert caught.value.code == "TaskStatusConflict"
+    assert "任务正在运行" in str(caught.value)
+
+
+def test_volcengine_probe_accepts_only_task_not_found(volc_config, upstream):
+    path = f"/api/v1/tasks/{faceswap.VOLC_PROBE_TASK_ID}"
+    upstream.route(
+        "GET",
+        path,
+        httpx.Response(
+            400,
+            json={"code": "InvalidParameter", "message": "task does not exist"},
+        ),
+    )
+    ok, message = asyncio.run(faceswap.probe(volc_config))
+    assert ok and "不产生换脸计费" in message
+
+    upstream.responses[("GET", path)] = [
+        httpx.Response(401, json={"code": "AuthenticationError", "message": "invalid key"})
+    ]
+    ok, message = asyncio.run(faceswap.probe(volc_config))
+    assert not ok and "AuthenticationError" in message
+
+
+def test_volcengine_client_token_rejects_non_printable_or_long_values(volc_config):
+    for value in ("x" * 65, "line\nbreak", "中文"):
+        with pytest.raises(faceswap.FaceSwapError, match="client_token"):
+            asyncio.run(
+                faceswap.submit(
+                    volc_config,
+                    model="default",
+                    source_url="source",
+                    target_url="target",
+                    idempotency_key=value,
+                )
+            )
 
 
 @pytest.mark.parametrize(
@@ -407,6 +597,269 @@ def test_faceswap_submit_poll_download_without_ark_generation(db, fake_faceswap,
     assert fake_ark.downloads == [LONG_URL]
     assert fake_faceswap.polls == ["shared-task", "shared-task"]
     assert len(fake_faceswap.submits) == 1
+
+
+def _use_volcengine(db: Session) -> None:
+    config = db.scalar(select(ModelConfig))
+    config.base_url = "https://mediakit.cn-beijing.volces.com/api/v1"
+    config.model_name = "default"
+    db.commit()
+
+
+def test_volcengine_asset_command_normalizes_source_video(db, monkeypatch):
+    source = media_store.store_blob(7, MP4).rel_path
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        Path(command[-1]).write_bytes(MP4)
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(jobs, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(jobs.subprocess, "run", fake_run)
+
+    prepared = jobs._prepare_volcengine_asset(
+        7, source, kind="source", duration_s=3
+    )
+
+    command, kwargs = calls[0]
+    assert prepared.endswith(".mp4")
+    assert (media_store.settings.upload_media_path / prepared).is_file()
+    assert command[command.index("-ss") + 1] == "0"
+    assert command[command.index("-t") + 1] == "3.000"
+    assert "0:a?" in command
+    assert "libx264" in command and "yuv420p" in command and "aac" in command
+    assert "1920" in command[command.index("-vf") + 1]
+    assert kwargs == {
+        "capture_output": True, "text": True, "timeout": 180, "check": False
+    }
+
+
+def test_volcengine_png_target_is_reused_without_conversion(db, monkeypatch):
+    source = media_store.store_blob(1, PNG).rel_path
+
+    def unexpected_run(*args, **kwargs):
+        raise AssertionError("PNG target should not invoke ffmpeg")
+
+    monkeypatch.setattr(jobs.subprocess, "run", unexpected_run)
+
+    assert jobs._prepare_volcengine_asset(1, source, kind="target", duration_s=None) == source
+
+
+def test_volcengine_asset_command_converts_target_image_to_png(db, monkeypatch):
+    original_path = media_store.settings.upload_media_path / media_store.store_blob(7, PNG).rel_path
+    source_path = original_path.with_suffix(".webp")
+    original_path.rename(source_path)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_bytes(PNG)
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(jobs, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(jobs.subprocess, "run", fake_run)
+
+    prepared = jobs._prepare_volcengine_asset(
+        7, str(source_path.relative_to(media_store.settings.upload_media_path)).replace("\\", "/"),
+        kind="target",
+        duration_s=None,
+    )
+
+    command = calls[0]
+    assert prepared.endswith(".png")
+    assert (media_store.settings.upload_media_path / prepared).is_file()
+    assert "0:v:0" in command
+    assert command[command.index("-frames:v") + 1] == "1"
+    assert Path(command[-1]).suffix == ".png"
+
+
+def test_volcengine_job_prepares_preview_and_submits_public_mp4_urls(
+    db, fake_faceswap, monkeypatch
+):
+    _use_volcengine(db)
+    monkeypatch.setattr(jobs.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    calls = []
+
+    def prepare(project_id, rel_path, *, kind, duration_s):
+        calls.append((kind, duration_s))
+        return media_store.store_blob(project_id, MP4).rel_path
+
+    monkeypatch.setattr(jobs, "_prepare_volcengine_asset", prepare)
+    job = _queued(
+        db,
+        request={
+            "source_rel_path": "materials/1/source.webm",
+            "target_rel_path": "characters/1/face.webp",
+            "preview": True,
+        },
+    )
+    _tick(db)
+    db.refresh(job)
+
+    assert calls == [("source", 3), ("target", None)]
+    assert fake_faceswap.submits[0]["source_url"].startswith(
+        "https://media.example.com/uploads/videos/7/"
+    )
+    assert fake_faceswap.submits[0]["source_url"].endswith(".mp4")
+    assert job.request["volc_source_rel_path"].endswith(".mp4")
+    assert job.request["volc_target_rel_path"]
+
+
+def test_volcengine_full_job_does_not_trim_fractional_source_tail(
+    db, fake_faceswap, monkeypatch
+):
+    _use_volcengine(db)
+    monkeypatch.setattr(jobs.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    calls = []
+
+    def prepare(project_id, rel_path, *, kind, duration_s):
+        calls.append((kind, duration_s))
+        return media_store.store_blob(project_id, MP4).rel_path
+
+    monkeypatch.setattr(jobs, "_prepare_volcengine_asset", prepare)
+    job = _queued(
+        db,
+        request={
+            "source_rel_path": "materials/1/source.webm",
+            "target_rel_path": "characters/1/face.webp",
+            "duration_s": 12,
+            "preview": False,
+        },
+    )
+    _tick(db)
+    db.refresh(job)
+
+    assert calls == [("source", None), ("target", None)]
+    assert job.status == JOB_RUNNING
+
+
+def test_volcengine_retry_reuses_prepared_inputs(db, fake_faceswap, monkeypatch):
+    _use_volcengine(db)
+    monkeypatch.setattr(jobs.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    calls = []
+
+    def prepare(project_id, rel_path, *, kind, duration_s):
+        calls.append(kind)
+        return media_store.store_blob(project_id, MP4).rel_path
+
+    monkeypatch.setattr(jobs, "_prepare_volcengine_asset", prepare)
+    fake_faceswap.submit_error = faceswap.FaceSwapError("busy", code="Busy", retriable=True)
+    job = _queued(db, request={"source_rel_path": "materials/1/source.mp4", "target_rel_path": "characters/1/face.png"})
+    _tick(db)
+    db.refresh(job)
+    assert job.status == JOB_QUEUED and job.submitted_at is None
+
+    fake_faceswap.submit_error = None
+    _tick(db)
+    db.refresh(job)
+    assert job.status == JOB_RUNNING
+    assert calls == ["source", "target"]
+    assert len(fake_faceswap.submits) == 2
+    assert fake_faceswap.submits[0]["source_url"] == fake_faceswap.submits[1]["source_url"]
+
+
+def test_volcengine_cancel_during_prepare_never_submits_or_deletes_reused_target(
+    db, fake_faceswap, monkeypatch
+):
+    _use_volcengine(db)
+    monkeypatch.setattr(jobs.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    source_original = media_store.store_blob(7, MP4).rel_path
+    target_original = media_store.store_blob(1, PNG).rel_path
+    prepared = []
+
+    def prepare(project_id, rel_path, *, kind, duration_s):
+        result = media_store.store_blob(project_id, MP4).rel_path if kind == "source" else rel_path
+        prepared.append(result)
+        return result
+
+    async def cancel_after_prepare(fn, *args, **kwargs):
+        result = fn(*args, **kwargs)
+        with jobs.SessionLocal() as other:
+            await jobs.cancel(other, OWNER, job.id)
+        return result
+
+    monkeypatch.setattr(jobs, "_prepare_volcengine_asset", prepare)
+    monkeypatch.setattr(jobs.asyncio, "to_thread", cancel_after_prepare)
+    job = _queued(
+        db,
+        request={
+            "source_rel_path": source_original,
+            "target_rel_path": target_original,
+            "volc_source_rel_path": "videos/7/stale.mp4",
+            "volc_target_rel_path": "characters/1/stale.png",
+        },
+    )
+    _tick(db)
+    db.refresh(job)
+    assert job.status == JOB_CANCELLED
+    assert fake_faceswap.submits == []
+    assert (media_store.settings.upload_media_path / source_original).is_file()
+    assert (media_store.settings.upload_media_path / target_original).is_file()
+    assert not (media_store.settings.upload_media_path / prepared[0]).exists()
+
+
+def test_volcengine_prepare_failure_cleans_new_asset_and_keeps_originals(
+    db, fake_faceswap, monkeypatch
+):
+    _use_volcengine(db)
+    monkeypatch.setattr(jobs.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    source_original = media_store.store_blob(7, MP4).rel_path
+    target_original = media_store.store_blob(1, PNG).rel_path
+    prepared = []
+
+    def prepare(project_id, rel_path, *, kind, duration_s):
+        if kind == "target":
+            raise faceswap.FaceSwapError("target failed", code="PreprocessFailed")
+        result = media_store.store_blob(project_id, MP4).rel_path
+        prepared.append(result)
+        return result
+
+    monkeypatch.setattr(jobs, "_prepare_volcengine_asset", prepare)
+    job = _queued(db, request={"source_rel_path": source_original, "target_rel_path": target_original})
+    _tick(db)
+    db.refresh(job)
+
+    assert job.status == JOB_FAILED and job.error_code == "PreprocessFailed"
+    assert fake_faceswap.submits == []
+    assert not (media_store.settings.upload_media_path / prepared[0]).exists()
+    assert (media_store.settings.upload_media_path / source_original).is_file()
+    assert (media_store.settings.upload_media_path / target_original).is_file()
+
+
+def test_volcengine_cancel_after_prepare_commit_cleans_derived_assets(
+    db, fake_faceswap, monkeypatch
+):
+    _use_volcengine(db)
+    monkeypatch.setattr(jobs.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    source_original = media_store.store_blob(7, MP4).rel_path
+    target_original = media_store.store_blob(1, PNG).rel_path
+    prepared = []
+
+    def prepare(project_id, rel_path, *, kind, duration_s):
+        result = media_store.store_blob(project_id, MP4).rel_path if kind == "source" else rel_path
+        prepared.append(result)
+        return result
+
+    original_prepare = jobs._prepare_volcengine_inputs
+
+    async def prepare_then_cancel(db, job):
+        result = await original_prepare(db, job)
+        with jobs.SessionLocal() as other:
+            await jobs.cancel(other, OWNER, job.id)
+        return result
+
+    monkeypatch.setattr(jobs, "_prepare_volcengine_asset", prepare)
+    monkeypatch.setattr(jobs, "_prepare_volcengine_inputs", prepare_then_cancel)
+    job = _queued(db, request={"source_rel_path": source_original, "target_rel_path": target_original})
+    _tick(db)
+    db.refresh(job)
+
+    assert job.status == JOB_CANCELLED
+    assert fake_faceswap.submits == []
+    assert not (media_store.settings.upload_media_path / prepared[0]).exists()
+    assert (media_store.settings.upload_media_path / source_original).is_file()
+    assert (media_store.settings.upload_media_path / target_original).is_file()
 
 
 def test_concurrent_workers_claim_job_once(db, fake_faceswap):

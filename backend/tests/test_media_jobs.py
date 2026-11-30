@@ -432,6 +432,24 @@ def test_a_dead_process_image_running_is_taken_over(db, fake_ark):
     assert job.status == JOB_SUCCEEDED and len(fake_ark.images) == 1
 
 
+def test_claim_lease_is_stored_at_whole_seconds(db, fake_ark, monkeypatch):
+    """租约必须落在整秒上：MySQL 的 DATETIME 不存小数秒，带微秒写进去再读出来就变样，
+    释放时拿内存里那份原值做等值比较永远不成立，作业被自己的租约锁满 15 分钟。"""
+    job = _queued(db, KIND_VIDEO, status=JOB_RUNNING, submitted_at=db_now())
+    monkeypatch.setattr(
+        jobs, "db_now", lambda: db_now().replace(microsecond=654321)
+    )
+
+    claimed = jobs._claim_job(db, job.id)
+
+    assert claimed is not None
+    _, claim_until = claimed
+    assert claim_until.microsecond == 0
+    jobs._release_claim(db, job.id, claim_until)
+    db.refresh(job)
+    assert job.claim_until is None
+
+
 # ---- 视频：提交 + 轮询 ----------------------------------------------------
 
 

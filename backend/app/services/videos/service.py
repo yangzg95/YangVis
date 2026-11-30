@@ -86,7 +86,7 @@ from app.services.media import (
     VIDEO_GEN_MODES,
 )
 from app.services.media import jobs as media_jobs
-from app.services.media import ark, store
+from app.services.media import ark, faceswap, store
 from app.services.materials import KIND_IMAGE as MATERIAL_IMAGE
 from app.services.materials.service import MaterialService
 from app.services.materials.store import store_material
@@ -2157,8 +2157,17 @@ class VideoService:
         face_jobs = self._face_swap_jobs(project.id) if project.creation_mode == "face_swap" else {}
         face_info = None
         if project.face_swap:
+            bound_job = face_jobs.get("full") or face_jobs.get("preview")
+            face_config = (
+                self._db.get(ModelConfig, bound_job.model_config_id)
+                if bound_job is not None and bound_job.model_config_id
+                else default_model_config(self._db, self._owner_id, ModelPurpose.FACE_SWAP)
+            )
+            if face_config is not None and face_config.owner_id != self._owner_id:
+                face_config = None
             face_info = VideoFaceSwapInfo(
                 **project.face_swap,
+                provider=faceswap.protocol_name(face_config) if face_config else "generic",
                 preview_job=_job_out(face_jobs.get("preview")),
                 full_job=_job_out(face_jobs.get("full")),
             )

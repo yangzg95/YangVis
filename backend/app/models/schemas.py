@@ -3563,6 +3563,7 @@ class VideoFaceSwapOptions(BaseModel):
 
 class VideoFaceSwapInfo(VideoFaceSwapOptions):
     source_duration_s: int
+    provider: str = "generic"
     preview_job: Optional[MediaJobOut] = None
     full_job: Optional[MediaJobOut] = None
 

@@ -31,6 +31,7 @@ logger = logging.getLogger("yangvis.model_config")
 _ENDPOINT_SUFFIXES = (
     "/chat/completions",
     "/contents/generations/tasks",
+    "/tools/face-swap-video",
     "/images/generations",
     "/audio/speech",
     "/v1/swap",

@@ -310,13 +310,13 @@
         <template v-if="createModal.creationMode === 'face_swap'">
           <a-form-item label="换脸强度">
             <a-slider v-model:value="createModal.faceStrength" :min="0.3" :max="1" :step="0.05" :marks="{ 0.3: '0.3', 1: '1.0' }" />
-            <div class="hint">当前 {{ createModal.faceStrength.toFixed(2) }}。强度越高，面部特征替换越明显。</div>
+            <div class="hint">当前 {{ createModal.faceStrength.toFixed(2) }}。强度越高，面部特征替换越明显；火山 AI MediaKit 不使用此参数。</div>
           </a-form-item>
           <a-form-item required>
             <a-checkbox v-model:checked="createModal.consentConfirmed">我已获得目标人物本人授权，并拥有模板视频的使用权</a-checkbox>
             <div class="hint">仅用于合法授权内容；换脸不会去除原片水印，也不会改变原片动作与镜头。</div>
           </a-form-item>
-          <a-alert type="info" show-icon message="换脸服务配置" description="使用「模型与集成」中用途为「换脸」的通用 HTTP 服务配置。创建后会自动开始 3 秒试换，确认效果后才能生成全片。" />
+          <a-alert type="info" show-icon message="换脸服务配置" description="使用「模型与集成」中用途为「换脸」的配置，支持通用 HTTP 服务与火山 AI MediaKit。火山要求按量付费 AI MediaKit Key，输入会处理为最高 1080P MP4 与 JPEG / PNG 目标图；多人视频可能替换每帧最大的人脸。创建后自动开始 3 秒试换，确认效果后才能生成全片。" />
         </template>
         <template v-if="createModal.creationMode === 'idea' && createModal.mode === 'drama' && createModal.story">
           <a-form-item label="一句话故事" required>

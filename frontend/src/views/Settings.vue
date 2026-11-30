@@ -504,7 +504,7 @@
           </a-radio-group>
           <div class="hint">
             对话模型用于生成回答；向量模型用于知识库检索；图片与视频两档给短视频出首帧、出片；
-            语音档给短视频成片做 TTS 配音；换脸接入独立的通用 HTTP 服务。六类各配各的，互不顶替。
+            语音档给短视频成片做 TTS 配音；换脸支持通用 HTTP 服务与火山 AI MediaKit，按地址自动识别。六类各配各的，互不顶替。
             <template v-if="isImageVideoPurpose">
               它们走的不是 OpenAI 兼容接口，而是火山方舟自己的视觉模型端点，但地址 / 密钥的填法一样。
             </template>
@@ -515,8 +515,15 @@
             </template>
           </div>
           <div v-if="modal.form.purpose === 'face_swap'" class="hint">
-            换脸不是方舟模型：填写通用 HTTP 服务的 Base URL、Bearer API Key 与模型标识。
-            测试只请求 /v1/health，不提交换脸任务、不产生换脸计费。
+            <template v-if="isVolcengineFaceSwap">
+              火山 AI MediaKit：使用按量付费的 AI MediaKit API Key，不能填 Coding Plan / Agent Plan Key。
+              测试只读查询一个不存在的任务，验证地址与鉴权，不产生换脸计费；素材与计费权限以 3 秒试换为准。
+            </template>
+            <template v-else>
+              换脸不是方舟模型：填写通用 HTTP 服务的 Base URL、Bearer API Key 与模型标识。
+              测试只请求 /v1/health，不提交换脸任务、不产生换脸计费。
+            </template>
+            <a-button size="small" class="preset-button" @click="useVolcenginePreset">填入火山 AI MediaKit 配置</a-button>
           </div>
           <div v-if="isImageVideoPurpose" class="hint">
             图片与视频各限 2 个在途作业：方舟个人用户账号级只有 3 个并发位子，两档共用，所以两边都留了余量。
@@ -549,7 +556,12 @@
               密钥、资源与默认音色一次验全，但会产生极少量计费。
             </template>
             <template v-else-if="modal.form.purpose === 'face_swap'">
-              填换脸服务要求的模型标识，通常为 default；随换脸请求原样发送。
+              <template v-if="isVolcengineFaceSwap">
+                火山协议请求体没有 model，这里固定填 default，仅作记录与日志展示；换脸强度也不会发送给火山。
+              </template>
+              <template v-else>
+                填换脸服务要求的模型标识，通常为 default；随换脸请求原样发送。
+              </template>
             </template>
             <template v-else>
               填服务商要求的模型标识。部分服务商此处要求填部署 / 接入点 ID 而非模型名，填错会导致调用全部失败，保存后请用「测试」验证。
@@ -577,8 +589,15 @@
               /api/plan/v3），照服务商文档填。
             </template>
             <template v-else-if="modal.form.purpose === 'face_swap'">
-              Base URL 填到 /v1；也可填完整 /v1/swap，保存时会归一为 /v1。
-              系统按通用协议调用 /v1/swap、/v1/tasks/{id}，测试只读 /v1/health。
+              <template v-if="isVolcengineFaceSwap">
+                填 https://mediakit.cn-beijing.volces.com/api/v1；也可粘贴完整 /api/v1/tools/face-swap-video，保存时归一为 /api/v1。
+                系统调用火山提交、查询与批量取消接口。输入会自动预处理为最高 1080P 的 MP4，目标图转换为 JPEG / PNG；
+                应用限制原片最长 60 秒。多人视频会替换每帧最大的人脸，跨镜头可能切换人物。
+              </template>
+              <template v-else>
+                Base URL 填到 /v1；也可填完整 /v1/swap，保存时会归一为 /v1。
+                系统按通用协议调用 /v1/swap、/v1/tasks/{id}，测试只读 /v1/health。
+              </template>
             </template>
             <template v-else>
               兼容 OpenAI 协议的服务地址，通常以 /v1 结尾（火山方舟：https://ark.cn-beijing.volces.com/api/v3）。
@@ -592,7 +611,7 @@
             </template>
           </div>
         </a-form-item>
-        <a-form-item :label="modal.form.purpose === 'face_swap' ? 'Bearer API Key' : '密钥'">
+        <a-form-item :label="modal.form.purpose === 'face_swap' ? (isVolcengineFaceSwap ? 'AI MediaKit API Key' : 'Bearer API Key') : '密钥'">
           <a-input-password
             v-model:value="modal.form.api_key"
             :placeholder="modal.editing ? '留空则不修改已保存的密钥' : modal.form.purpose === 'face_swap' ? '换脸服务的 API Key' : 'sk-...'"
@@ -752,6 +771,29 @@ const ARK_MODEL_SERIES: Record<'image' | 'video' | 'tts', string[]> = {
 const OPENSPEECH_TTS_URL = 'https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional'
 
 const ARK_BASE_URL = 'https://ark.cn-beijing.volces.com/api/v3'
+const VOLCENGINE_FACESWAP_BASE_URL = 'https://mediakit.cn-beijing.volces.com/api/v1'
+
+const isVolcengineFaceSwap = computed(() => {
+  if (modal.form.purpose !== 'face_swap') return false
+  const raw = modal.form.base_url.trim()
+  if (!raw) return false
+  try {
+    const url = new URL(raw.includes('://') ? raw : `https://${raw}`)
+    const path = url.pathname.replace(/\/+$/, '')
+    return (
+      url.hostname === 'mediakit.cn-beijing.volces.com' &&
+      (path === '/api/v1' || path === '/api/v1/tools/face-swap-video')
+    )
+  } catch {
+    return false
+  }
+})
+
+function useVolcenginePreset() {
+  if (!modal.form.title.trim()) modal.form.title = '火山 AI MediaKit 换脸'
+  modal.form.model_name = 'default'
+  modal.form.base_url = VOLCENGINE_FACESWAP_BASE_URL
+}
 
 const purposeLabel = (value: ModelPurpose) => PURPOSE_LABELS[value]
 const purposeColor = (value: ModelPurpose) => PURPOSE_COLORS[value]
@@ -828,7 +870,7 @@ const arkModelOptions = computed(() =>
 const baseUrlPlaceholder = computed(() => {
   if (modal.form.purpose === 'tts') return OPENSPEECH_TTS_URL
   if (modal.form.purpose === 'image' || modal.form.purpose === 'video') return ARK_BASE_URL
-  if (modal.form.purpose === 'face_swap') return 'https://faceswap.example.com/v1'
+  if (modal.form.purpose === 'face_swap') return VOLCENGINE_FACESWAP_BASE_URL
   return 'https://api.openai.com/v1'
 })
 
@@ -879,8 +921,9 @@ function openEdit(m: ModelConfig) {
 }
 
 async function submit() {
-  const { title, model_name, base_url } = modal.form
-  if (!title.trim() || !model_name.trim() || !base_url.trim()) {
+  const { title, base_url } = modal.form
+  const modelName = modal.form.model_name.trim() || (isVolcengineFaceSwap.value ? 'default' : '')
+  if (!title.trim() || !modelName || !base_url.trim()) {
     message.warning('请填写标题、模型名称、模型地址')
     return
   }
@@ -911,7 +954,7 @@ async function submit() {
     const payload = {
       purpose: modal.form.purpose,
       title: title.trim(),
-      model_name: model_name.trim(),
+      model_name: modelName,
       base_url: base_url.trim(),
       remark: modal.form.remark.trim() || null,
       // 编辑时如果密钥留空就整个字段都不传，这样只改其他字段的编辑
@@ -1411,6 +1454,7 @@ onMounted(load)
 .hint {
   margin-top: 4px;
 }
+.preset-button { margin-top: 8px; }
 .netdisk-tag {
   margin-inline-end: 0;
 }

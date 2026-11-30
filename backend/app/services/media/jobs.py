@@ -35,7 +35,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import subprocess
+import tempfile
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import and_, delete, func, or_, select, update
@@ -65,6 +68,7 @@ from app.services.media import (
 )
 from app.services.media import ark, faceswap, store
 from app.services.model_config import default_model_config
+from app.services.publish.composer import ffmpeg_exe
 from app.timeutil import db_now
 
 logger = logging.getLogger("yangvis.media.jobs")
@@ -340,7 +344,10 @@ def _claim_available(now: datetime):
 def _claim_job(db: Session, job_id: int) -> Optional[Tuple[MediaJob, datetime]]:
     """用一条条件 UPDATE 认领作业，避免多 worker 同时提交同一条。"""
     now = db_now()
-    claim_until = now + timedelta(seconds=MEDIA_CLAIM_SECONDS)
+    # MySQL 的 DATETIME 不带小数秒，带微秒写进去会被四舍五入（不是截断）后再读出来；
+    # 释放时拿同一份内存值做等值比较就永远不成立，作业被自己的租约锁满 15 分钟。
+    # 租约是精度只到秒的墙上时间，落库前就对齐到整秒。
+    claim_until = (now + timedelta(seconds=MEDIA_CLAIM_SECONDS)).replace(microsecond=0)
     result = db.execute(
         update(MediaJob)
         .where(
@@ -634,7 +641,10 @@ def _record_faceswap_state(db: Session, job: MediaJob, state: faceswap.FaceSwapT
     values: Dict[str, Any] = {
         "last_polled_at": db_now(),
         "remote_task_id": _faceswap_remote_key(state.task_id),
-        "response": _trim({**state.raw, "task_id": state.task_id}, url_limit=8192),
+        "response": _trim(
+            {**state.raw, "task_id": state.task_id, "output_url": state.output_url},
+            url_limit=8192,
+        ),
     }
     if state.status == JOB_SUCCEEDED and not state.output_url:
         values.update(
@@ -662,17 +672,170 @@ def _record_faceswap_state(db: Session, job: MediaJob, state: faceswap.FaceSwapT
     return _commit_nonterminal(db, job, values)
 
 
+def _prepare_volcengine_asset(
+    project_id: int, rel_path: str, *, kind: str, duration_s: Optional[float]
+) -> Optional[str]:
+    if not store.is_safe_rel_path(rel_path):
+        raise faceswap.FaceSwapError("换脸素材路径不合法", code="BadMediaPath")
+    source = store.settings.upload_media_path / rel_path
+    if not source.is_file():
+        raise faceswap.FaceSwapError("换脸素材文件已丢失", code="MissingMedia")
+    if kind == "target" and Path(rel_path).suffix.lower() in (".jpg", ".jpeg", ".png"):
+        return rel_path
+
+    directory = store.settings.upload_media_path / "videos" / str(project_id)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".faceswap-", dir=directory) as temp:
+            extension = ".mp4" if kind == "source" else ".png"
+            output = Path(temp) / f"input{extension}"
+            scale = (
+                "scale=w='if(gte(iw,ih),max(2,trunc(min(1920,iw)/2)*2),-2)':"
+                "h='if(gte(iw,ih),-2,max(2,trunc(min(1920,ih)/2)*2))'"
+            )
+            command = [ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+            if kind == "source":
+                command += ["-ss", "0", "-i", str(source), "-map", "0:v:0", "-map", "0:a?"]
+                if duration_s is not None and duration_s > 0:
+                    command += ["-t", f"{duration_s:.3f}"]
+                command += [
+                    "-vf", scale,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                    "-movflags", "+faststart", str(output),
+                ]
+            else:
+                command += [
+                    "-i", str(source), "-map", "0:v:0", "-frames:v", "1",
+                    "-vf", scale, str(output),
+                ]
+            try:
+                result = subprocess.run(
+                    command, capture_output=True, text=True, timeout=180, check=False
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise faceswap.FaceSwapError(
+                    f"火山换脸素材预处理失败：{exc}", code="PreprocessFailed"
+                ) from exc
+            if result.returncode != 0:
+                raise faceswap.FaceSwapError(
+                    f"火山换脸素材预处理失败：{result.stderr[-300:]}",
+                    code="PreprocessFailed",
+                )
+            return store.store_file(project_id, output).rel_path
+    except faceswap.FaceSwapError:
+        raise
+    except Exception as exc:
+        raise faceswap.FaceSwapError(
+            f"火山换脸素材预处理失败：{str(exc)[:300]}", code="PreprocessFailed"
+        ) from exc
+
+
+def _delete_volcengine_derived_assets(
+    request: Dict[str, Any], source_rel: str = "", target_rel: str = ""
+) -> None:
+    for original_key, prepared_key, fallback in (
+        ("source_rel_path", "volc_source_rel_path", source_rel),
+        ("target_rel_path", "volc_target_rel_path", target_rel),
+    ):
+        original = str(request.get(original_key) or "")
+        prepared = str(fallback or request.get(prepared_key) or "")
+        if prepared and prepared != original and store.is_safe_rel_path(prepared):
+            store.delete_blob(prepared)
+
+
+async def _prepare_volcengine_inputs(
+    db: Session, job: MediaJob
+) -> Optional[Tuple[str, str]]:
+    request = dict(job.request or {})
+    project_id = int(request.get("project_id") or 0)
+    base = (settings.PUBLIC_MEDIA_BASE_URL or "").strip().rstrip("/")
+    if not base or project_id <= 0:
+        raise faceswap.FaceSwapError(
+            "火山换脸需要公网媒体地址与项目素材", code="MissingPublicMediaUrl"
+        )
+
+    source_rel = str(request.get("volc_source_rel_path") or "")
+    target_rel = str(request.get("volc_target_rel_path") or "")
+    created: List[str] = []
+    try:
+        if (
+            not store.is_safe_rel_path(source_rel)
+            or not (store.settings.upload_media_path / source_rel).is_file()
+        ):
+            original = str(request.get("source_rel_path") or "")
+            source_rel = await asyncio.to_thread(
+                _prepare_volcengine_asset,
+                project_id,
+                original,
+                kind="source",
+                duration_s=request.get("duration_s") if request.get("preview") else None,
+            ) or ""
+            if source_rel and source_rel != original:
+                created.append(source_rel)
+        if (
+            not store.is_safe_rel_path(target_rel)
+            or not (store.settings.upload_media_path / target_rel).is_file()
+        ):
+            original = str(request.get("target_rel_path") or "")
+            target_rel = await asyncio.to_thread(
+                _prepare_volcengine_asset,
+                project_id,
+                original,
+                kind="target",
+                duration_s=None,
+            ) or ""
+            if target_rel and target_rel != original:
+                created.append(target_rel)
+        if not source_rel or not target_rel:
+            raise faceswap.FaceSwapError("火山换脸素材预处理没有生成文件", code="PreprocessFailed")
+    except Exception:
+        for rel_path in created:
+            store.delete_blob(rel_path)
+        raise
+
+    db.refresh(job)
+    if job.status == JOB_CANCELLED:
+        _delete_volcengine_derived_assets(request, source_rel, target_rel)
+        return None
+    source_url = f"{base}/{store.resolve_url(source_rel).lstrip('/')}"
+    target_url = f"{base}/{store.resolve_url(target_rel).lstrip('/')}"
+    request.update(
+        volc_source_rel_path=source_rel,
+        volc_target_rel_path=target_rel,
+        source_url=source_url,
+        target_url=target_url,
+    )
+    db.execute(update(MediaJob).where(MediaJob.id == job.id).values(request=request))
+    db.commit()
+    db.refresh(job)
+    return source_url, target_url
+
+
 async def _submit_faceswap(db: Session, job: MediaJob, config: ModelConfig) -> None:
-    request = job.request or {}
+    request = dict(job.request or {})
     # 先提交幂等事实与尝试次数；网络超时后重发仍携带业务侧同一个幂等键。
     if not _begin_submission(db, job):
         return
 
+    source_url = str(request.get("source_url") or "")
+    target_url = str(request.get("target_url") or "")
+    if faceswap.is_volcengine(config):
+        prepared = await _prepare_volcengine_inputs(db, job)
+        if prepared is None:
+            return
+        source_url, target_url = prepared
+        request = dict(job.request or {})
+        db.refresh(job)
+        if job.status == JOB_CANCELLED:
+            _delete_volcengine_derived_assets(request)
+            return
+
     state = await faceswap.submit(
         config,
         model=job.model_name or config.model_name,
-        source_url=str(request.get("source_url") or ""),
-        target_url=str(request.get("target_url") or ""),
+        source_url=source_url,
+        target_url=target_url,
         start_s=request.get("start_s", 0.0),
         duration_s=request.get("duration_s"),
         strength=request.get("strength", 0.8),
@@ -684,7 +847,10 @@ async def _submit_faceswap(db: Session, job: MediaJob, config: ModelConfig) -> N
         .where(MediaJob.id == job.id)
         .values(
             remote_task_id=_faceswap_remote_key(state.task_id),
-            response=_trim({**state.raw, "task_id": state.task_id}, url_limit=8192),
+            response=_trim(
+                {**state.raw, "task_id": state.task_id, "output_url": state.output_url},
+                url_limit=8192,
+            ),
         )
     )
     db.commit()

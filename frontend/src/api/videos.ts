@@ -276,6 +276,7 @@ export interface VideoFaceSwapOptions {
 
 export interface VideoFaceSwapInfo extends VideoFaceSwapOptions {
   source_duration_s: number
+  provider: 'generic' | 'volcengine'
   preview_job: MediaJob | null
   full_job: MediaJob | null
 }

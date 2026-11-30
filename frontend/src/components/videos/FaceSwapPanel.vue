@@ -4,6 +4,10 @@
       <template #description>
         仅替换目标人脸，保持原片动作、镜头与节奏；成片保留原片音轨，不去水印。
         原片没有音轨时，成片无声。请仅处理已获授权的内容。
+        <template v-if="isVolcengine">
+          当前为火山 AI MediaKit：不支持换脸强度；多人视频会替换每帧最大的人脸，跨镜头可能切换人物。
+          试换会在服务端先裁出 3 秒 MP4，全片自动归一为最高 1080P MP4，产物及时转存本地。
+        </template>
       </template>
     </a-alert>
 
@@ -23,7 +27,7 @@
           </div>
         </div>
         <div class="face-facts">
-          <div><span>换脸强度</span><strong>{{ detail.face_swap?.strength ?? 0.8 }}</strong></div>
+          <div><span>换脸强度</span><strong>{{ isVolcengine ? '火山协议不支持' : detail.face_swap?.strength ?? 0.8 }}</strong></div>
           <div><span>授权确认</span><a-tag :color="detail.face_swap?.consent_confirmed ? 'success' : 'error'">{{ detail.face_swap?.consent_confirmed ? '已确认' : '未确认' }}</a-tag></div>
         </div>
       </section>
@@ -110,6 +114,7 @@ const full = computed(() => props.detail.face_swap?.full_job)
 const publishJob = computed(() => props.detail.publish_job)
 const target = computed(() => props.characters.find((item) => String(item.id) === props.detail.face_swap?.character_id))
 const sourceDuration = computed(() => props.detail.face_swap?.source_duration_s ?? '—')
+const isVolcengine = computed(() => props.detail.face_swap?.provider === 'volcengine')
 const previewUrl = computed(() => preview.value?.status === 'succeeded' ? preview.value.url : '')
 const fullUrl = computed(() => full.value?.status === 'succeeded' ? full.value.url : '')
 const previewSucceeded = computed(() => Boolean(previewUrl.value))

@@ -1,15 +1,16 @@
-"""可配置换脸服务的通用异步客户端。
+"""通用换脸服务与火山 AI MediaKit 的异步协议客户端。
 
-协议只有四个端点：``POST /v1/swap``、``GET /v1/tasks/{id}``、
-``POST /v1/tasks/{id}/cancel`` 与只读的 ``GET /v1/health``。凭证和地址均来自
-``ModelConfig``；本模块不读取服务端新增配置，也不负责作业重试或产物转存。
+通用协议使用 ``/v1/swap``、``/v1/tasks/{id}``、逐任务 cancel 与 ``/v1/health``。
+火山 AI MediaKit 使用 ``/api/v1/tools/face-swap-video``、``/api/v1/tasks/{id}``
+与批量 ``/api/v1/tasks/terminate``，按 Base URL 自动分流。凭证和地址均来自
+``ModelConfig``；本模块不负责作业重试或产物转存。
 """
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -30,6 +31,13 @@ SWAP_PATH = "/v1/swap"
 TASKS_PATH = "/v1/tasks"
 HEALTH_PATH = "/v1/health"
 DEFAULT_TIMEOUT = 60.0
+
+VOLC_HOST = "mediakit.cn-beijing.volces.com"
+VOLC_API_PREFIX = "/api/v1"
+VOLC_SWAP_PATH = "/tools/face-swap-video"
+VOLC_TASKS_PATH = "/tasks"
+VOLC_TERMINATE_PATH = "/tasks/terminate"
+VOLC_PROBE_TASK_ID = "yangvis-connectivity-probe-00000000"
 
 _STATUS_ALIASES = {
     "queued": JOB_QUEUED,
@@ -101,6 +109,38 @@ def _headers(config: ModelConfig) -> Dict[str, str]:
 
 def _url(config: ModelConfig, path: str) -> str:
     return f"{(config.base_url or '').rstrip('/')}{path}"
+
+
+def is_volcengine(config: ModelConfig) -> bool:
+    try:
+        parsed = urlparse((config.base_url or "").strip())
+        return parsed.hostname == VOLC_HOST and parsed.path.rstrip("/") == VOLC_API_PREFIX
+    except ValueError:
+        return False
+
+
+def protocol_name(config: ModelConfig) -> str:
+    return "volcengine" if is_volcengine(config) else "generic"
+
+
+def _raise_volc_business_error(body: dict, status_code: int = 200) -> None:
+    if body.get("success") is not False:
+        return
+    error = body.get("error")
+    if not isinstance(error, dict):
+        error = {}
+    code = str(error.get("code") or body.get("code") or "UpstreamError")
+    message = str(error.get("message") or body.get("message") or "上游没有给出原因")
+    param = str(error.get("param") or "")
+    detail = f"（{param}）" if param else ""
+    retriable = status_code == 429 or status_code >= 500
+    if retriable:
+        text = f"火山换脸服务暂时不可用（{status_code} {code}）：{message[:300]}"
+    else:
+        text = f"火山换脸调用失败（{status_code} {code}）：{message[:300]}{detail}"
+    raise FaceSwapError(
+        text, code=code, status_code=status_code, retriable=retriable
+    )
 
 
 def _error_detail(response: httpx.Response) -> Tuple[str, str]:
@@ -189,14 +229,35 @@ def _task_from_body(body: dict, *, fallback_id: str = "", require_id: bool = Fal
     else:
         error_code = str(body.get("error_code") or "")
         error_message = str(error or "")
+    result = body.get("result")
+    result = result if isinstance(result, dict) else {}
     return FaceSwapTask(
         task_id=task_id,
         status=normalize_status(body.get("status") or JOB_QUEUED),
-        output_url=str(body.get("output_url") or ""),
+        output_url=str(body.get("output_url") or result.get("video_url") or ""),
         error_code=error_code,
         error_message=error_message,
         raw=body,
     )
+
+
+def _volc_submit_payload(
+    *, source_url: str, target_url: str, idempotency_key: str
+) -> dict:
+    payload = {
+        "video_url": source_url,
+        "face_mappings": [{"target_face_url": target_url}],
+    }
+    if idempotency_key:
+        if len(idempotency_key) > 64 or any(
+            not 0x20 <= ord(char) <= 0x7E for char in idempotency_key
+        ):
+            raise FaceSwapError(
+                "火山幂等键 client_token 最多 64 个可打印 ASCII 字符",
+                code="BadClientToken",
+            )
+        payload["client_token"] = idempotency_key
+    return payload
 
 
 async def submit(
@@ -211,6 +272,22 @@ async def submit(
     idempotency_key: str = "",
 ) -> FaceSwapTask:
     """创建换脸任务；幂等键由业务侧提供并原样透传。"""
+    if is_volcengine(config):
+        body = await _request_json(
+            config,
+            "POST",
+            VOLC_SWAP_PATH,
+            payload=_volc_submit_payload(
+                source_url=source_url,
+                target_url=target_url,
+                idempotency_key=idempotency_key,
+            ),
+        )
+        _raise_volc_business_error(body)
+        task = _task_from_body(body, require_id=True)
+        logger.info("volcengine faceswap task created: id=%s", task.task_id)
+        return task
+
     payload = {
         "model": model,
         "source_url": source_url,
@@ -228,14 +305,40 @@ async def submit(
 
 async def poll(config: ModelConfig, task_id: str) -> FaceSwapTask:
     """查询一次换脸任务。"""
-    body = await _request_json(
-        config, "GET", f"{TASKS_PATH}/{quote(task_id, safe='')}"
-    )
+    prefix = VOLC_TASKS_PATH if is_volcengine(config) else TASKS_PATH
+    body = await _request_json(config, "GET", f"{prefix}/{quote(task_id, safe='')}")
+    if is_volcengine(config):
+        _raise_volc_business_error(body)
     return _task_from_body(body, fallback_id=task_id)
 
 
 async def cancel(config: ModelConfig, task_id: str) -> None:
     """请求上游取消任务；本地是否取消仍由作业层决定。"""
+    if is_volcengine(config):
+        body = await _request_json(
+            config,
+            "POST",
+            VOLC_TERMINATE_PATH,
+            payload={"task_ids": [task_id]},
+        )
+        _raise_volc_business_error(body)
+        result = body.get("result")
+        result = result if isinstance(result, dict) else {}
+        failed = result.get("terminate_failed_tasks") or []
+        if failed:
+            item = failed[0] if isinstance(failed[0], dict) else {}
+            error = item.get("error")
+            error = error if isinstance(error, dict) else {}
+            code = str(error.get("code") or item.get("code") or "TerminateFailed")
+            message = str(
+                error.get("message") or item.get("message") or item.get("reason") or "上游拒绝取消"
+            )
+            raise FaceSwapError(
+                f"火山换脸取消失败（{code}）：{message[:300]}", code=code
+            )
+        logger.info("volcengine faceswap task cancelled: id=%s", task_id)
+        return
+
     await _request_json(
         config, "POST", f"{TASKS_PATH}/{quote(task_id, safe='')}/cancel", payload={}
     )
@@ -243,7 +346,28 @@ async def cancel(config: ModelConfig, task_id: str) -> None:
 
 
 async def probe(config: ModelConfig) -> Tuple[bool, str]:
-    """只读健康检查，不创建任务、不产生计费。"""
+    """只读探测，不创建换脸任务、不产生计费。"""
+    if is_volcengine(config):
+        try:
+            await _request_json(
+                config, "GET", f"{VOLC_TASKS_PATH}/{VOLC_PROBE_TASK_ID}", timeout=10.0
+            )
+        except FaceSwapError as exc:
+            lowered = exc.__str__().lower()
+            if exc.code == "InvalidParameter" and "task" in lowered and any(
+                token in lowered for token in ("not found", "not exist", "不存在")
+            ):
+                return True, (
+                    "火山 AI MediaKit 地址与鉴权通过（只读探测，不产生换脸计费）；"
+                    "模型效果、素材格式与计费权限请以 3 秒试换为准"
+                )
+            logger.warning("volcengine faceswap probe failed for config %s: %s", config.id, exc)
+            return False, str(exc)
+        except Exception as exc:  # noqa: BLE001 - 探测失败只反馈给设置页
+            logger.warning("volcengine faceswap probe errored for config %s: %s", config.id, exc)
+            return False, f"调用失败：{str(exc)[:200]}"
+        return False, "火山只读探测意外查到了任务，请检查探测任务 ID"
+
     try:
         await _request_json(config, "GET", HEALTH_PATH, timeout=10.0)
     except FaceSwapError as exc:
