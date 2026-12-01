@@ -19,10 +19,10 @@
         <a-button size="small" @click="goToMaterials">
           <PictureOutlined /> 素材库
         </a-button>
-        <a-button v-if="!isFaceSwap" size="small" :loading="generating" :disabled="projectLoading" @click="onRegenerate">
+        <a-button v-if="isIdea" size="small" :loading="generating" :disabled="projectLoading" @click="onRegenerate">
           <ReloadOutlined /> 重新生成脚本
         </a-button>
-        <a-tooltip v-if="!isFaceSwap" :title="renderBlockHint">
+        <a-tooltip v-if="isIdea" :title="renderBlockHint">
           <span>
             <a-button
               size="small"
@@ -34,7 +34,7 @@
             </a-button>
           </span>
         </a-tooltip>
-        <a-tooltip v-if="!isFaceSwap" :title="clipBlockHint">
+        <a-tooltip v-if="isIdea" :title="clipBlockHint">
           <span>
             <a-button
               size="small"
@@ -46,7 +46,7 @@
             </a-button>
           </span>
         </a-tooltip>
-        <a-dropdown v-if="!isFaceSwap" trigger="click">
+        <a-dropdown v-if="isIdea" trigger="click">
           <a-button size="small" :disabled="!shots.length">
             <DownloadOutlined /> 导出字幕
           </a-button>
@@ -66,7 +66,7 @@
 
     <a-alert v-if="loadError" type="error" show-icon class="wb-alert" :message="loadError" />
     <a-alert
-      v-if="!isFaceSwap && !loadError && !imageReady"
+      v-if="isIdea && !loadError && !imageReady"
       type="warning"
       show-icon
       class="wb-alert"
@@ -101,29 +101,27 @@
       <template #action><a-button size="small" type="primary" @click="goToSettings">去配置</a-button></template>
     </a-alert>
     <a-alert
-      v-if="isTemplateRemake"
-      type="info"
+      v-if="isTemplateRemake && !videoReferenceReady"
+      type="warning"
       show-icon
-      class="wb-alert template-alert"
-      message="模板重制 · 近似重制，非逐帧换脸"
+      class="wb-alert"
+      message="模板重制尚未配置公网媒体地址"
+      description="直接重制需要视频模型通过公网 URL 拉取模板。请配置 PUBLIC_MEDIA_BASE_URL，并确认模板符合模型对参考视频的使用限制。"
     >
-      <template #description>
-        <div class="template-description">
-          <video v-if="templateUrl" :src="templateUrl" controls preload="metadata" muted playsinline />
-          <div>
-            <strong>{{ templateName || '参考模板视频' }}</strong>
-            <p>沿用模板的节奏、钩子与镜头组织，按本项目人物与要求重新演绎；不承诺动作逐帧一致。服务端先本地抽帧理解模板，分析文本再交给策划师；模板视频不会发送给视频生成模型。</p>
-          </div>
-        </div>
-      </template>
+      <template #action><a-button size="small" type="primary" @click="goToSettings">去配置</a-button></template>
     </a-alert>
-
     <FaceSwapPanel
       v-if="isFaceSwap && latestDetail"
       :detail="latestDetail"
       :characters="characters"
       @updated="applyFaceSwapDetail"
       @settings="goToSettings"
+    />
+    <TemplateRemakePanel
+      v-else-if="isTemplateRemake && latestDetail"
+      :detail="latestDetail"
+      :characters="characters"
+      @updated="applyDetail"
     />
     <main v-else class="wb-body">
       <!-- 分镜列表：顺序即成片顺序，时间轴由这个顺序累加出来 -->
@@ -1225,7 +1223,7 @@
               </template>
               <template v-else>
                 <!-- antd 的 Checkbox 不把 title 透到 label 上，禁用原因得挂在外层。 -->
-                <span :title="referencePreviousHint">
+                <span v-if="!isTemplateRemake" :title="referencePreviousHint">
                   <a-checkbox
                     v-model:checked="referencePrevious"
                     :disabled="!videoReferenceReady"
@@ -1413,11 +1411,14 @@
         message="这些镜头现在发不出去"
         :description="clipProblemsText"
       />
-      <div class="toolbar toolbar--snug">
+      <div v-if="!isTemplateRemake" class="toolbar toolbar--snug">
         <a-checkbox v-model:checked="referencePrevious" :disabled="!videoReferenceReady">
           参考上一版片段
         </a-checkbox>
         <span class="muted">{{ referencePreviousHint }}</span>
+      </div>
+      <div v-else class="toolbar toolbar--snug">
+        <span class="muted">每个分镜固定参考模板视频；不与「参考上一版」或首帧混用。</span>
       </div>
       <div class="toolbar toolbar--between toolbar--snug">
         <span :class="picked.length ? 'muted' : 'pick-empty'">
@@ -1524,6 +1525,7 @@ import {
 import MaterialPicker from '@/components/videos/MaterialPicker.vue'
 import CharacterPicker from '@/components/videos/CharacterPicker.vue'
 import FaceSwapPanel from '@/components/videos/FaceSwapPanel.vue'
+import TemplateRemakePanel from '@/components/videos/TemplateRemakePanel.vue'
 import { copyText } from '@/utils/clipboard'
 import { saveTextFile } from '@/utils/download'
 import { blobErrorMessage, errorText } from '@/utils/errors'
@@ -1598,13 +1600,11 @@ const projectId = ref(Number(route.params.id) || 0)
 const title = ref('')
 const platform = ref<VideoPlatform>('douyin')
 const creationMode = ref<VideoCreationMode>('idea')
-const templateMaterialId = ref<number | null>(null)
-const templateUrl = ref('')
-const templateName = ref('')
 const faceSwap = ref<VideoFaceSwapInfo | null>(null)
 const latestDetail = ref<VideoProjectDetail | null>(null)
 const isFaceSwap = computed(() => creationMode.value === 'face_swap')
 const isTemplateRemake = computed(() => creationMode.value === 'template_remake')
+const isIdea = computed(() => creationMode.value === 'idea')
 const genModeOptions = computed(() => isTemplateRemake.value
   ? GEN_MODE_OPTIONS.filter((item) => item.value === 'reference')
   : GEN_MODE_OPTIONS)
@@ -1785,12 +1785,16 @@ const renderOkDisabled = computed(
     !renderTargets.value.length ||
     missingPromptInTarget.value.length > 0,
 )
-/** 片段这一档的门槛：首帧那几条之外，还要有验证过的视频模型。 */
-const clipBlockHint = computed(() =>
-  videoReady.value ? renderBlockHint.value : '先配好用途为「视频」的模型',
-)
 /** 余量取不到时不拦：真正的门槛在服务端入队那一步，与 loadReadiness 同一取舍。 */
 const videoReferenceReady = computed(() => capacity.value?.video_reference_ready ?? true)
+/** 片段这一档要有验证过的视频模型；模板重制还必须能把模板公网地址交给模型。 */
+const clipBlockHint = computed(() => {
+  if (!videoReady.value) return '先配好用途为「视频」的模型'
+  if (isTemplateRemake.value && !videoReferenceReady.value) {
+    return '模板重制需要配置 PUBLIC_MEDIA_BASE_URL，供视频模型拉取模板'
+  }
+  return renderBlockHint.value
+})
 const referencePreviousHint = computed(() =>
   videoReferenceReady.value
     ? '把本镜上一版成片当参考视频送上去，沿用它的主体形象与运镜；这一档不再发首帧（方舟禁止两者混用），只有已出片的镜头能发。'
@@ -2049,9 +2053,7 @@ function applyDetail(detail: VideoProjectDetail) {
   title.value = detail.title
   platform.value = detail.platform
   creationMode.value = detail.creation_mode || 'idea'
-  templateMaterialId.value = detail.template_material_id
-  templateUrl.value = detail.template_url
-  templateName.value = detail.template_name
+  if (creationMode.value === 'template_remake') referencePrevious.value = false
   faceSwap.value = detail.face_swap
   state.value = detail.status
   idea.value = detail.idea
@@ -2095,9 +2097,6 @@ function resetProjectState() {
   title.value = ''
   platform.value = 'douyin'
   creationMode.value = 'idea'
-  templateMaterialId.value = null
-  templateUrl.value = ''
-  templateName.value = ''
   faceSwap.value = null
   latestDetail.value = null
   state.value = 'analyzing'
@@ -3377,11 +3376,18 @@ function imageRefCount(shot: VideoShot): number {
  */
 function clipProblem(shot?: VideoShot): string {
   if (!shot) return '还没有镜头'
-  if (shot.gen_mode === 'first_last_frame') return '首尾帧这一档还没开'
+  if (shot.gen_mode === 'first_last_frame' && !isTemplateRemake.value)
+    return '首尾帧这一档还没开'
   if (!shot.video_prompt.trim()) return '缺运动提示词'
-  if (shot.gen_mode === 'first_frame' && !referencePrevious.value && !frameUrlOf(shot))
+  if (
+    shot.gen_mode === 'first_frame' &&
+    !referencePrevious.value &&
+    !isTemplateRemake.value &&
+    !frameUrlOf(shot)
+  )
     return '首帧还没出图'
-  if (shot.gen_mode === 'reference' && !imageRefCount(shot)) return '没有可用的参考图'
+  if (shot.gen_mode === 'reference' && !isTemplateRemake.value && !imageRefCount(shot))
+    return '没有可用的参考图'
   if (referencePrevious.value && !clipUrlOf(shot)) return '没有上一版可参考'
   return ''
 }
@@ -3446,7 +3452,7 @@ onActivated(() => {
   void loadMaterials()
   // 同理，人物库页的建档/删除也要重新取一次才能体现在角色组里。
   void loadCharacters()
-  // 也可能去设置页配好了公网基址：「参考上一版」那个勾选框据此解禁。
+  // 也可能去设置页配好了公网基址：模板重制与「参考上一版」据此解禁。
   void loadCapacity()
   // 同样可能刚在「模型与集成」配好/测通了模型：就绪旗标只在 mounted 拉过，
   // keep-alive 复活不补拉的话，图片/视频/TTS 的缺模型告警会一直挂旧状态。
@@ -3541,23 +3547,6 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
 
 .wb-alert {
   margin: 8px 16px 0;
-}
-
-.template-description {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.template-description video {
-  width: 120px;
-  max-height: 180px;
-  border-radius: 8px;
-  background: #000;
-}
-
-.template-description p {
-  margin: 4px 0 0;
 }
 
 .wb-body {

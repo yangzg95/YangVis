@@ -106,6 +106,8 @@ export interface VideoParams {
   tts_speed: number
   /** 尾帧链式渲染：上一镜尾帧作为下一镜首帧，镜间画面物理连续；只在相邻两镜 scene_key 相同时发生。 */
   chain_clips: boolean
+  /** 直接重制的内部切段缓存：序号到项目媒体路径；普通项目为空。 */
+  template_segments?: Record<string, string>
 }
 
 /** 发布用的一包：标题候选、话题标签、封面描述。 */
@@ -368,7 +370,7 @@ export interface MediaCapacityOut {
   jobs: MediaCapacity[]
   /** data_url 时首帧必须落在服务器本地；public_url 需要配公网基址。 */
   image_transport: string
-  /** 「参考上一版片段」能不能用：方舟的视频参考只收公网 URL，没配基址就发不出去。 */
+  /** 模板重制/「参考上一版片段」能不能用：视频参考只收公网 URL，没配基址就发不出去。 */
   video_reference_ready: boolean
 }
 
@@ -380,7 +382,7 @@ export const videosApi = {
     }),
   /** 选镜头之前就要显示的并发余量。 */
   capacity: () => request<MediaCapacityOut>({ url: '/office/videos/capacity' }),
-  /** 创建即发起脚本生成：一次两阶段流程要几十秒，后端交给后台任务，这里不等。 */
+  /** 想法项目创建后生成脚本；模板项目同步入队直接重制；换脸项目同步入队 3 秒试换。 */
   create: (payload: VideoProjectCreate) =>
     request<VideoProjectItem>({
       url: '/office/videos',

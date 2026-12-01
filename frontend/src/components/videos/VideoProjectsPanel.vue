@@ -111,6 +111,7 @@
         </template>
         <template v-else-if="column.key === 'script'">
           <a-tag v-if="record.creation_mode === 'face_swap'" color="magenta">原片换脸</a-tag>
+          <a-tag v-else-if="record.creation_mode === 'template_remake'" color="blue">直接重制</a-tag>
           <template v-else>
           <!-- 脚本状态来自认领这条片子的运行，点它直接看那次运行的现场。 -->
           <a-tooltip :title="statusHint(record.status, record.error_msg)">
@@ -148,7 +149,7 @@
           <a-space :size="4" wrap>
             <a-button size="small" type="link" @click="openWorkbench(record)">工作台</a-button>
             <a-popconfirm
-              v-if="record.creation_mode !== 'face_swap'"
+              v-if="record.creation_mode === 'idea'"
               title="重新生成会整包替换创作卡、口播文案与全部分镜（含已保存内容），已渲出的首帧与片段将不再挂在新镜头上，确认继续？"
               ok-text="重新生成"
               cancel-text="取消"
@@ -188,7 +189,7 @@
       v-model:open="createModal.open"
       title="新建短视频"
       :confirm-loading="createModal.submitting"
-      :ok-text="createModal.creationMode === 'face_swap' ? '创建并试换' : createModal.creationMode === 'template_remake' ? '创建并生成脚本' : '生成脚本'"
+      :ok-text="createModal.creationMode === 'face_swap' ? '创建并试换' : createModal.creationMode === 'template_remake' ? '创建并直接重制' : '生成脚本'"
       :ok-button-props="{ disabled: Boolean(createReadinessHint) }"
       cancel-text="取消"
       width="640px"
@@ -201,7 +202,7 @@
             <a-radio-button value="template_remake">模板重制</a-radio-button>
             <a-radio-button value="face_swap">原片换脸</a-radio-button>
           </a-radio-group>
-          <div class="hint">想法项目从文案生成分镜；模板重制近似演绎参考视频；换脸保留原片动作与镜头，仅替换目标人脸。</div>
+          <div class="hint">想法项目从文案生成分镜；模板重制不经过脚本，直接由视频模型参考原片重制；换脸保留原片动作与镜头，仅替换目标人脸。</div>
         </a-form-item>
         <a-alert v-if="createReadinessHint" type="warning" show-icon class="create-readiness" :message="createReadinessHint">
           <template #action><a-button size="small" type="primary" @click="goToSettings">去配置</a-button></template>
@@ -227,13 +228,13 @@
               <VideoCameraOutlined /> {{ selectedTemplate ? selectedTemplate.name : '从素材库选择一个视频模板' }}
             </a-button>
             <video v-if="selectedTemplate?.url" :src="selectedTemplate.url" class="create-template-video" controls preload="metadata" muted playsinline />
-            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '原片需由本站提供公网地址，供换脸服务拉取；请确保拥有使用权。' : '模板视频只在服务端本地抽帧分析，不会发送给视频生成模型；请确保拥有使用权。' }}</div>
+            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '原片需由本站提供公网地址，供换脸服务拉取；请确保拥有使用权。' : '直接重制支持 4-60 秒模板；超过模型单段上限会自动均衡分段、顺序合成，不生成剧情文本或可编辑分镜。' }}</div>
           </a-form-item>
           <a-form-item :label="createModal.creationMode === 'face_swap' ? '目标人物' : '出场人物'" required>
             <a-button block @click="castPickerOpen = true">
               <TeamOutlined /> {{ targetCastText || (createModal.creationMode === 'face_swap' ? '选择换入脸部的目标人物' : '从人物库选择出场人物') }}
             </a-button>
-            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '换脸只使用一个目标人物的清晰形象图。' : '角色档案会喂给策划师与分镜师，形象图在渲染时自动注入。' }}</div>
+            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '换脸只使用一个目标人物的清晰形象图。' : '所选人物的形象图会与模板视频一起交给视频模型，用于重新演绎目标人物。' }}</div>
           </a-form-item>
         </template>
         <a-form-item v-if="createModal.creationMode === 'idea'" label="想法" required>
@@ -441,7 +442,7 @@ const projects = ref<VideoProjectItem[]>([])
 const loading = ref(false)
 const chatReady = ref(true)
 const imageReady = ref(true)
-const chatVisionReady = ref(false)
+const videoReady = ref(true)
 const faceSwapReady = ref(true)
 const capacity = ref<MediaCapacityOut | null>(null)
 const readinessLoaded = ref(false)
@@ -544,11 +545,11 @@ const targetCastText = computed(() =>
 const createReadinessHint = computed(() => {
   if (!readinessLoaded.value || readinessLoading.value) return '正在检查模型配置，请稍候'
   const missing: string[] = []
-  if (createModal.creationMode !== 'face_swap') {
+  if (createModal.creationMode === 'idea') {
     if (!chatReady.value) missing.push('对话')
-    if (createModal.creationMode === 'template_remake' && !chatVisionReady.value) {
-      missing.push('对话模型的图片理解能力')
-    }
+  } else if (createModal.creationMode === 'template_remake') {
+    if (!videoReady.value) missing.push('视频')
+    if (!capacity.value?.video_reference_ready) missing.push('公网媒体地址（PUBLIC_MEDIA_BASE_URL）')
   } else {
     if (!faceSwapReady.value) missing.push('换脸')
     if (!capacity.value?.video_reference_ready) missing.push('公网媒体地址（PUBLIC_MEDIA_BASE_URL）')
@@ -707,14 +708,14 @@ async function loadReadiness() {
     const [status, mediaCapacity] = await Promise.all([settingsApi.status(), videosApi.capacity()])
     chatReady.value = status.chat.ready
     imageReady.value = status.image.ready
-    chatVisionReady.value = status.chat.supports_vision === true
+    videoReady.value = status.video.ready
     faceSwapReady.value = status.face_swap.ready
     capacity.value = mediaCapacity
   } catch {
     // 新建前置条件不可猜：读不到明确拦住模板/换脸，避免提交后才暴露缺配置。
     chatReady.value = false
     imageReady.value = false
-    chatVisionReady.value = false
+    videoReady.value = false
     faceSwapReady.value = false
     capacity.value = null
   } finally {
@@ -820,7 +821,13 @@ async function onCreate() {
         : {}),
     })
     createModal.open = false
-    message.success(isFaceSwap ? '项目已创建，已自动开始 3 秒试换' : '已开始生成脚本，稍后在工作台里逐镜调整')
+    message.success(
+      isFaceSwap
+        ? '项目已创建，已自动开始 3 秒试换'
+        : isIdea
+          ? '已开始生成脚本，稍后在工作台里逐镜调整'
+          : '已把模板和人物交给视频模型，开始直接重制',
+    )
     openWorkbench(created)
     await load()
   } catch (err) {

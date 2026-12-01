@@ -156,12 +156,8 @@ def create_project(
     payload: VideoProjectCreate,
     service: VideoService = Depends(get_service),
 ) -> APIResponse[VideoProjectItem]:
-    """新建一个短视频项目并开始生成脚本。
-
-    对话模型和想法都在这里同步校验，模型调用交给后台任务：一次两阶段的流程要
-    几十秒，留给 ``BackgroundTasks`` 才是能跑完的地方。
-    """
-    if payload.creation_mode != "face_swap":
+    """新建短视频：想法项目生成脚本，模板项目直接入队视频重制，换脸项目先试换。"""
+    if payload.creation_mode == "idea":
         service.require_chat_config()
     try:
         project = service.create_project(
@@ -178,21 +174,23 @@ def create_project(
             story=payload.story.model_dump() if payload.story else None,
             template_material_id=payload.template_material_id,
             face_swap=payload.face_swap.model_dump() if payload.face_swap else None,
-            start_run=payload.creation_mode != "face_swap",
+            start_run=payload.creation_mode in ("idea", "template_remake"),
         )
     except ValueError as exc:
         # MediaJobError 也在这一档：它是 ValueError 的子类，媒体门槛的拒绝与
         # 参数校验的拒绝在界面上是同一种东西。
         return APIResponse(code=-1, message=str(exc))
 
-    if project.creation_mode != "face_swap":
+    if project.creation_mode == "idea":
         background.add_task(
             _script_task, service.owner_id, project.id, (project.brief or {}).get("mode")
         )
-    return APIResponse(
-        data=service.to_item(project),
-        message="已开始生成 3 秒试换" if project.creation_mode == "face_swap" else "已开始生成脚本",
-    )
+    messages = {
+        "idea": "已开始生成脚本",
+        "template_remake": "已开始直接重制",
+        "face_swap": "已开始生成 3 秒试换",
+    }
+    return APIResponse(data=service.to_item(project), message=messages[project.creation_mode])
 
 
 @router.get("/{project_id}", response_model=APIResponse[VideoProjectDetail])

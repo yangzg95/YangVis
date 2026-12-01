@@ -79,7 +79,7 @@ export interface ReadinessStatus {
   video: PurposeStatus
   /** 配音是可选能力，不参与短视频页面准入，只在工作台的配音开关处给提示。 */
   tts: PurposeStatus
-  /** 原片换脸是可配置的独立 HTTP 服务，不参与普通模板重制的准入门槛。 */
+  /** 原片换脸是独立 HTTP 服务；模板重制直接复用视频模型，不依赖换脸配置。 */
   face_swap: PurposeStatus
   kb: {
     status: string

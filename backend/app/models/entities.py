@@ -1275,7 +1275,7 @@ class VideoProject(Base):
     # idea | template_remake | face_swap；存量项目补列后一律按 idea 处理。
     creation_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="idea")
     template_material_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    # 模板视频只用于本地抽帧分析；缓存文本后重跑脚本不再重复消耗视觉模型额度。
+    # 旧版模板抽帧分析缓存；直接重制不再读写，保留列兼容存量数据库。
     template_analysis: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
     face_swap: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 

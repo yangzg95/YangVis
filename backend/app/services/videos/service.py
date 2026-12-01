@@ -17,8 +17,9 @@
 而重启时它们必然给出三个答案。
 
 渲染阶段有三个入队口：``render_frames``（首帧图）、``render_clips``（视频片段）、
-``render_cover``（封面图）。片段吃的是首帧的产物，所以顺序上先出图再出片；重做片段时
-可选把本镜上一版成片挂成参考视频（``reference_previous``，要 ``PUBLIC_MEDIA_BASE_URL``）。
+``render_cover``（封面图）。首帧档的片段吃本镜首帧产物；模板重制会把项目模板直接挂成
+参考视频，重做普通片段时也可选上一版成片（``reference_previous``）。两种视频参考都要
+``PUBLIC_MEDIA_BASE_URL``，且都不能与首帧混用。
 ``first_last_frame`` 那一档还没开——尾帧要另起一条产物链路，入队时当场拒绝。
 """
 from __future__ import annotations
@@ -104,11 +105,12 @@ from app.services.videos.normalize import (
     drama_story_error,
     normalize_brief,
     normalize_scene_key,
+    SHOT_MAX_S,
     shots_from_model,
     text_of,
 )
 from app.services.videos.probe import probe_video_duration
-from app.services.videos.template import analyze_template
+from app.services.videos.remake import cut_template_segment, plan_template_segments
 from app.services.workflows.builtin import finish_builtin_step, start_builtin
 from app.services.workflows.defs import WorkflowService
 from app.services.workflows.runs import (
@@ -155,6 +157,10 @@ PLATFORM_LABELS = {
 # duration=-1，与这里按镜传的 9:16 + 镜头秒数冲突（异步报错）。能显式锁定子任务的
 # omni_reference_task_type 只有 2.5 支持，2.0 系传不得，所以只能靠措辞落在「参考」那类。
 REFERENCE_PREVIOUS_HINT = "参考@视频1的主体形象、画面风格与运镜节奏，按以下描述重新生成一段视频："
+TEMPLATE_REFERENCE_HINT = (
+    "模板重制：参考@视频1的画面风格、镜头语言与节奏，按以下要求重新生成原创视频，"
+    "不要复制原片字幕、品牌标识或受保护内容："
+)
 
 # Seedance 2.5 型号识别：方舟接入点 ID 形如 doubao-seedance-2-5-251015（系列名里的
 # 点在 ID 里写成连字符），也兼容直接填 doubao-seedance-2.5 系列名的配置。
@@ -247,20 +253,6 @@ def _style_note(style: Dict[str, Any]) -> str:
     return f"全片风格（每一镜的提示词都要贴住它）：{'；'.join(parts)}\n\n" if parts else ""
 
 
-def _template_note(project: VideoProject) -> str:
-    if project.creation_mode != "template_remake":
-        return ""
-    note = (
-        "模板重制模式：以下结论来自模板视频的本地抽帧视觉理解，不是原视频引用。"
-        "请沿用其节奏、钩子与镜头组织，按本项目角色和补充要求重新演绎；"
-        "这是近似重制，不承诺动作逐帧一致，不要复制原片品牌标识、字幕或受保护内容。\n\n"
-    )
-    analysis = str(project.template_analysis or "").strip()
-    if analysis:
-        note += f"模板视觉分析（仅作为结构参考）：\n{analysis}\n\n"
-    return note
-
-
 def _script_inputs(
     project: VideoProject, brief_note: str = "", characters_note: str = ""
 ) -> Dict[str, str]:
@@ -296,7 +288,8 @@ def _script_inputs(
             f"用户的补充要求：{project.requirement}\n\n" if project.requirement else ""
         ),
         "brief_note": brief_note,
-        "template_note": _template_note(project),
+        # 模板重制已改为视频模型直接生成，不再进入这条脚本工作流。
+        "template_note": "",
         "max_shots": str(settings.VIDEO_MAX_SHOTS),
     }
 
@@ -507,15 +500,6 @@ class VideoService:
         """脚本阶段的门槛：得先有一份验证过的默认对话模型（与简历、幻灯片同一约定）。"""
         return require_chat_model(self._db, self._owner_id)
 
-    def require_vision_chat_config(self) -> ModelConfig:
-        config = self.require_chat_config()
-        if not config.supports_vision:
-            raise ValueError(
-                f"对话模型「{config.title}」未开启图片理解，无法分析模板视频；"
-                "请到「系统设置 → 模型管理」勾选「图片理解」"
-            )
-        return config
-
     def require_image_config(self) -> ModelConfig:
         """渲染阶段的门槛：媒体配置要求**已经通过探测**，理由见 :func:`resolve_media_config`。"""
         return media_jobs.resolve_media_config(self._db, self._owner_id, KIND_IMAGE)
@@ -545,11 +529,70 @@ class VideoService:
             raise ValueError("模板视频文件已丢失，请重新上传")
         return asset
 
+    @staticmethod
+    def _template_segment_limit(config: ModelConfig) -> int:
+        # 2.5 文档写 30 秒，上游实际错误边界曾出现 30.2；按整数上限留余量。
+        return 30 if _is_seedance_25(config.model_name) else SHOT_MAX_S
+
+    def _template_reference_paths(
+        self,
+        project: VideoProject,
+        rows: Sequence[VideoShot],
+        picked: Sequence[VideoShot],
+        template: MaterialAsset,
+        config: ModelConfig,
+    ) -> Dict[int, str]:
+        """短模板用原片；长模板按创建时规划的时间段切出并缓存项目级派生文件。"""
+        limit = self._template_segment_limit(config)
+        source = settings.upload_media_path / str(template.rel_path)
+        duration = probe_video_duration(source)
+        if len(rows) == 1:
+            if duration > limit:
+                raise ValueError(
+                    f"模板实际约 {duration} 秒，超过当前单段 {limit} 秒参考视频上限；"
+                    "请用当前版本重新创建项目以自动分段，本次未提交计费任务"
+                )
+            return {rows[0].id: str(template.rel_path)}
+
+        if any(row.duration_s > limit for row in rows):
+            raise ValueError(
+                f"当前视频型号每段最多参考 {limit} 秒，现有分段不再适用；"
+                "请切回原型号或重新创建项目"
+            )
+        params = dict(project.params or {})
+        cached = dict(params.get("template_segments") or {})
+        changed = False
+        for row in picked:
+            key = str(row.sort_order)
+            rel_path = str(cached.get(key) or "")
+            belongs = rel_path.startswith(f"videos/{project.id}/")
+            if belongs and store.is_safe_rel_path(rel_path) and (
+                settings.upload_media_path / rel_path
+            ).is_file():
+                continue
+            rel_path = cut_template_segment(
+                project.id,
+                source,
+                start_s=int(row.start_s),
+                duration_s=int(row.duration_s),
+            )
+            cached[key] = rel_path
+            changed = True
+        if changed:
+            params["template_segments"] = cached
+            project.params = params
+            self._db.commit()
+        return {
+            row.id: str(cached.get(str(row.sort_order)) or template.rel_path)
+            for row in picked
+        }
+
     def _public_media_url(self, rel_path: str) -> str:
         base = (settings.PUBLIC_MEDIA_BASE_URL or "").strip().rstrip("/")
         if not base:
             raise ValueError(
-                "原片换脸与「参考上一版」都需要公网地址：请先配置 PUBLIC_MEDIA_BASE_URL（本站对外 origin）"
+                "模板重制、原片换脸与「参考上一版」都需要公网地址："
+                "请先配置 PUBLIC_MEDIA_BASE_URL（本站对外 origin）"
             )
         url = store.resolve_url(rel_path)
         if not url:
@@ -631,14 +674,30 @@ class VideoService:
         normalized_cast = self._normalize_character_ids(character_ids)
         face_options: Optional[VideoFaceSwapOptions] = None
         source_duration = 0
+        template_plan: List[Dict[str, int]] = []
         if creation_mode in ("template_remake", "face_swap"):
             template = self._template_asset(template_material_id)
         if creation_mode == "template_remake":
-            self.require_vision_chat_config()
-        if creation_mode == "template_remake" and not normalized_cast:
-            raise ValueError("请选择要出镜或换入的目标人物")
-        if creation_mode == "template_remake":
-            clean_idea = clean_idea or f"参考「{template.name}」重制短视频"
+            if not normalized_cast:
+                raise ValueError("请选择要出镜或换入的目标人物")
+            clean_idea = clean_idea or f"参考「{template.name}」直接重制短视频"
+            video_config = (
+                self.require_video_config()
+                if start_run
+                else default_model_config(self._db, self._owner_id, ModelPurpose.VIDEO)
+            )
+            source_duration = probe_video_duration(
+                settings.upload_media_path / str(template.rel_path)
+            )
+            segment_limit = (
+                self._template_segment_limit(video_config)
+                if video_config is not None
+                else SHOT_MAX_S
+            )
+            template_plan = plan_template_segments(source_duration, segment_limit)
+            source_duration = sum(item["duration_s"] for item in template_plan)
+            if start_run:
+                self._public_media_url(str(template.rel_path))
         if creation_mode == "face_swap":
             self.require_face_swap_config()
             self._public_media_url(str(template.rel_path))
@@ -659,8 +718,8 @@ class VideoService:
 
         brief = (
             VideoBrief(
-                mode="drama" if mode == "drama" else "standard",
-                story=story if mode == "drama" else None,
+                mode="drama" if creation_mode == "idea" and mode == "drama" else "standard",
+                story=story if creation_mode == "idea" and mode == "drama" else None,
                 duration_s=duration_s or (source_duration if source_duration else 15),
             ).model_dump()
             if mode == "drama" or duration_s or source_duration
@@ -668,8 +727,10 @@ class VideoService:
         )
         brief = normalize_brief(brief, normalized_cast)
         project_params = VideoParams(**(params or {})).model_dump()
+        if creation_mode in ("template_remake", "face_swap"):
+            project_params.update(tts_enabled=False, chain_clips=False)
         if creation_mode == "face_swap":
-            project_params.update(tts_enabled=False, generate_audio=False, chain_clips=False)
+            project_params["generate_audio"] = False
 
         project = VideoProject(
             owner_id=self._owner_id,
@@ -692,47 +753,62 @@ class VideoService:
         try:
             self._db.add(project)
             self._db.flush()
-            if creation_mode == "face_swap":
-                shot = VideoShot(
-                    project_id=project.id,
-                    owner_id=self._owner_id,
-                    sort_order=0,
-                    start_s=0,
-                    duration_s=source_duration,
-                    scene="原片换脸",
-                    scene_key="",
-                    camera="保持原片镜头",
-                    action="保持原片动作，仅替换目标人脸",
-                    dialogue="",
-                    on_screen_text="",
-                    image_prompt="",
-                    video_prompt="保持原片动作与镜头，仅替换目标人脸",
-                    gen_mode=MODE_REFERENCE,
-                    material_ids=[str(template.id)],
-                )
-                self._db.add(shot)
-            self._db.flush()
-            project_id, shot_id = project.id, shot.id if creation_mode == "face_swap" else None
+            shot_ids: List[int] = []
+            if creation_mode in ("template_remake", "face_swap"):
+                is_template = creation_mode == "template_remake"
+                plan = template_plan if is_template else [{"start_s": 0, "duration_s": source_duration}]
+                for index, segment in enumerate(plan, start=1):
+                    shot = VideoShot(
+                        project_id=project.id,
+                        owner_id=self._owner_id,
+                        sort_order=index if is_template else 0,
+                        start_s=segment["start_s"],
+                        duration_s=segment["duration_s"],
+                        scene=(
+                            f"模板直接重制 {index}/{len(plan)}"
+                            if is_template and len(plan) > 1
+                            else ("模板直接重制" if is_template else "原片换脸")
+                        ),
+                        scene_key="",
+                        camera="参考模板对应时间段" if is_template else "保持原片镜头",
+                        action=clean_requirement if is_template else "保持原片动作，仅替换目标人脸",
+                        dialogue="",
+                        on_screen_text="",
+                        image_prompt="",
+                        video_prompt=(
+                            clean_requirement if is_template else "保持原片动作与镜头，仅替换目标人脸"
+                        ),
+                        gen_mode=MODE_REFERENCE,
+                        material_ids=[] if is_template else [str(template.id)],
+                    )
+                    self._db.add(shot)
+                    self._db.flush()
+                    shot_ids.append(shot.id)
+            project_id = project.id
             self._db.commit()
             self._db.refresh(project)
         except Exception:
             self._db.rollback()
             raise
-        if creation_mode == "face_swap":
+        if creation_mode == "face_swap" or (creation_mode == "template_remake" and start_run):
             try:
-                self.render_face_swap(project_id, preview=True)
+                if creation_mode == "face_swap":
+                    self.render_face_swap(project_id, preview=True)
+                else:
+                    self.render_clips(project_id, [])
             except Exception:
+                # 创建即渲染是一个整体：入队失败不能留下看似可运行、实际缺配置的半项目。
                 self._db.rollback()
                 self._db.execute(
                     delete(MediaJob).where(
                         MediaJob.owner_id == self._owner_id,
                         MediaJob.biz_type == BIZ_VIDEO_SHOT,
-                        MediaJob.biz_id == str(shot_id),
+                        MediaJob.biz_id.in_([str(item) for item in shot_ids]),
                     )
                 )
                 self._db.execute(
                     delete(VideoShot).where(
-                        VideoShot.id == shot_id,
+                        VideoShot.project_id == project_id,
                         VideoShot.owner_id == self._owner_id,
                     )
                 )
@@ -743,8 +819,9 @@ class VideoService:
                     )
                 )
                 self._db.commit()
+                store.delete_project_dir(project_id)
                 raise
-        elif start_run:
+        elif creation_mode == "idea" and start_run:
             self._start_script_run(project)
         logger.info(
             "video project created: id=%s owner=%s mode=%s title=%r characters=%s",
@@ -774,8 +851,8 @@ class VideoService:
             project.idea = clean_idea
         if fields.get("requirement") is not None:
             clean_requirement = str(fields["requirement"]).strip()[:512] or None
-            if project.creation_mode == "template_remake" and clean_requirement != project.requirement:
-                project.template_analysis = None
+            if project.creation_mode == "template_remake" and not clean_requirement:
+                raise ValueError("直接重制要求不能为空")
             project.requirement = clean_requirement
         if fields.get("brief") is not None:
             brief = VideoBrief(**fields["brief"]).model_dump()
@@ -790,8 +867,10 @@ class VideoService:
             project.style = VideoStyle(**fields["style"]).model_dump()
         if fields.get("params") is not None:
             project.params = VideoParams(**fields["params"]).model_dump()
+            if project.creation_mode in ("template_remake", "face_swap"):
+                project.params.update(tts_enabled=False, chain_clips=False)
             if project.creation_mode == "face_swap":
-                project.params.update(tts_enabled=False, generate_audio=False, chain_clips=False)
+                project.params["generate_audio"] = False
         if fields.get("publish") is not None:
             project.publish = VideoPublish(**fields["publish"]).model_dump()
         if fields.get("character_ids") is not None:
@@ -800,8 +879,14 @@ class VideoService:
                 if set(map(str, fields["character_ids"])) != {target_id}:
                     raise ValueError("原片换脸项目不能更换目标人物，请新建项目")
             # 空列表也是显式语义（清空角色组），所以认 None 而不是 falsy。
-            project.character_ids = self._normalize_character_ids(fields["character_ids"])
+            normalized_ids = self._normalize_character_ids(fields["character_ids"])
+            if project.creation_mode == "template_remake" and not normalized_ids:
+                raise ValueError("直接重制至少需要一个目标人物")
+            project.character_ids = normalized_ids
         project.brief = normalize_brief(project.brief, project.character_ids)
+        if project.creation_mode == "template_remake":
+            project.brief["mode"] = "standard"
+            project.brief["story"] = None
 
         self._db.commit()
         self._db.refresh(project)
@@ -905,18 +990,10 @@ class VideoService:
         状态会让用户看不出这次到底喂了什么。
         """
         project = self.get_project(project_id)
-        if project.creation_mode == "face_swap":
-            raise ValueError("原片换脸项目不使用脚本与分镜编辑")
+        if project.creation_mode in ("template_remake", "face_swap"):
+            raise ValueError("直接重制与原片换脸不使用脚本；请在结果面板修改要求并重渲")
         if requirement is not None:
-            clean_requirement = requirement.strip()[:512] or None
-            if (
-                project.creation_mode == "template_remake"
-                and clean_requirement != project.requirement
-            ):
-                project.template_analysis = None
-            project.requirement = clean_requirement
-        if project.creation_mode == "template_remake" and not project.template_analysis:
-            self.require_vision_chat_config()
+            project.requirement = requirement.strip()[:512] or None
         if running_subjects(self._db, self._owner_id, SUBJECT_VIDEO_PROJECT, [project.id]):
             raise ValueError("该项目正在生成脚本，请勿重复触发")
         if duration_s:
@@ -959,27 +1036,6 @@ class VideoService:
             + "\n\n"
         )
 
-    async def _prepare_template_analysis(
-        self, project: VideoProject, run: WorkflowRun
-    ) -> WorkflowRun:
-        """抽帧分析成功后补进本次运行输入；重跑脚本直接复用项目里的文本快照。"""
-        if not str(project.template_analysis or "").strip():
-            config = self.require_vision_chat_config()
-            template = self._template_asset(project.template_material_id)
-            project.template_analysis = await analyze_template(
-                config,
-                settings.upload_media_path / str(template.rel_path),
-                project.requirement or "",
-            )
-            self._db.commit()
-            self._db.refresh(project)
-        inputs = dict(run.inputs or {})
-        inputs["template_note"] = _template_note(project)
-        run.inputs = inputs
-        self._db.commit()
-        self._db.refresh(run)
-        return run
-
     async def run_script(
         self, project_id: int, expected_mode: Optional[str] = None
     ) -> None:
@@ -1004,8 +1060,6 @@ class VideoService:
             project.title,
         )
         try:
-            if project.creation_mode == "template_remake":
-                run = await self._prepare_template_analysis(project, run)
             step = await finish_builtin_step(
                 self._db, self._owner_id, run.id, step_key=STEP_SCRIPT
             )
@@ -1111,8 +1165,8 @@ class VideoService:
         排队的结果，不是一个可以被前端独立维护的事实，两处各写一遍迟早对不上。
         """
         project = self.get_project(project_id)
-        if project.creation_mode == "face_swap":
-            raise ValueError("原片换脸项目保留唯一的原片镜头，不能编辑分镜")
+        if project.creation_mode in ("template_remake", "face_swap"):
+            raise ValueError("直接重制与原片换脸都保留固定时间段，不能编辑分镜")
         if len(shots) > settings.VIDEO_MAX_SHOTS:
             raise ValueError(f"一个项目最多 {settings.VIDEO_MAX_SHOTS} 个镜头")
         if shot_beats is None and any("beat_id" in item for item in shots):
@@ -1196,8 +1250,8 @@ class VideoService:
         「这次生成 N 张」，回来只有 N-1 张，那比一次拒绝难查得多。
         """
         project = self.get_project(project_id)
-        if project.creation_mode == "face_swap":
-            raise ValueError("原片换脸项目没有分镜首帧，请使用换脸面板")
+        if project.creation_mode in ("template_remake", "face_swap"):
+            raise ValueError("直接重制与原片换脸不使用首帧，请直接渲染视频")
         config = self.require_image_config()
         rows = self.shots_of(project_id)
         wanted_ids = {int(item) for item in shot_ids or ()}
@@ -1364,12 +1418,9 @@ class VideoService:
         首帧档喂的是**这一镜已经渲好的首帧产物**，不再重新出图：状态与路径的唯一
         事实源是作业行，所以这里认的是指针指向那条作业真的落盘了没有。
 
-        ``reference_previous`` 是重做时的「参考上一版」：把本镜 ``video_job_id`` 指着
-        的那份成片再挂成 ``reference_video``，让新片沿用上一版的形象与运镜，而不是
-        重掷一次骰子。默认关——开着就再也拿不到「完全重来一版」了。
-
-        这一档**不再发首帧**，因此也不要求首帧已出图：方舟禁止首帧/尾帧与参考素材
-        混用，而上一版成片已经承载了画面。任务类型随之变成纯「参考生视频」。
+        模板重制把项目模板和最新重制要求直接交给 ``reference_video`` 链路，不经过脚本；
+        普通项目的 ``reference_previous`` 则把本镜上一版成片挂成参考视频。两者互斥，
+        都不要求首帧已出图：方舟禁止首帧/尾帧与参考素材混用，参考图片仍允许携带。
 
         ``params.chain_clips``（同场景自动衔接）是逐镜判定而不是整批开关：只有紧邻的
         前一镜与它 ``scene_key`` 一致、且这一镜走首帧档，才把上一镜的尾帧换成本镜的
@@ -1380,11 +1431,21 @@ class VideoService:
         if project.creation_mode == "face_swap":
             raise ValueError("原片换脸请使用换脸面板的「3 秒试换 / 生成全片」，不要走分镜渲染")
         config = self.require_video_config()
-        if reference_previous and not (settings.PUBLIC_MEDIA_BASE_URL or "").strip():
+        template_reference = project.creation_mode == "template_remake"
+        if template_reference and reference_previous:
+            raise ValueError("模板重制已固定参考模板视频，不能再同时开启「参考上一版」")
+        template = (
+            self._template_asset(project.template_material_id) if template_reference else None
+        )
+        if (reference_previous or template_reference) and not (
+            settings.PUBLIC_MEDIA_BASE_URL or ""
+        ).strip():
             raise ValueError(
-                "「参考上一版」需要公网地址：方舟的视频参考只收公网 URL，"
+                "模板重制与「参考上一版」需要公网地址：方舟的视频参考只收公网 URL，"
                 "请先在服务端配置 PUBLIC_MEDIA_BASE_URL（本站对外 origin）"
             )
+        if template is not None:
+            self._public_media_url(str(template.rel_path))
         rows = self.shots_of(project_id)
         wanted_ids = {int(item) for item in shot_ids or ()}
         picked = [row for row in rows if not wanted_ids or row.id in wanted_ids]
@@ -1400,8 +1461,12 @@ class VideoService:
             else {}
         )
         params = project.params or {}
-        # 链式与「参考上一版」互斥：后者是显式重做动作，开启时链式让位。
-        chain_on = bool(params.get("chain_clips")) and not reference_previous
+        # 链式与两种参考视频都互斥：参考视频不能再混首帧，尾帧链接在这一档让位。
+        chain_on = (
+            bool(params.get("chain_clips"))
+            and not reference_previous
+            and not template_reference
+        )
         # 项目全量镜头的序号 → 行：链式找的是叙事意义上的紧邻前镜，不是本次选中集合
         # 里的前一个（只选 3、5 两镜时，镜 5 要接的是镜 4 而不是镜 3）。
         shot_by_order = {row.sort_order: row for row in rows}
@@ -1438,8 +1503,8 @@ class VideoService:
         # 产物（角色形象已经烤在首帧里，重复挂参考图会撞方舟「首帧禁混参考素材」
         # 的 400），t2v 一档图都不给。配了人像素材的角色在这一档换成 asset 引用。
         cast_paths = self._character_references(project)
-        # 素材库里只有图片类进得了请求体：视频素材那一档还没接（它同样要公网地址，
-        # 与下面「参考上一版」走的是同一条路），镜头上只留一条已记录、暂未使用的引用。
+        # 逐镜手工素材仍只接图片；模板视频不走 shot.material_ids，而由项目级模板引用
+        # 统一附加，与「参考上一版」共用下面的 reference_video 通道。
         refs = {
             row.id: _merge_reference_images(
                 cast_paths,
@@ -1455,10 +1520,20 @@ class VideoService:
         }
 
         problems: List[str] = []
-        unsupported = [row.sort_order for row in picked if row.gen_mode == MODE_FIRST_LAST_FRAME]
+        unsupported = [
+            row.sort_order
+            for row in picked
+            if row.gen_mode == MODE_FIRST_LAST_FRAME and not template_reference
+        ]
         if unsupported:
             problems.append(f"第 {_shot_nums(unsupported)} 镜选了首尾帧生视频，这一档还没开")
-        no_prompt = [row.sort_order for row in picked if not (row.video_prompt or "").strip()]
+        no_prompt = [
+            row.sort_order
+            for row in picked
+            if not str(
+                (project.requirement if template_reference else row.video_prompt) or ""
+            ).strip()
+        ]
         if no_prompt:
             problems.append(f"第 {_shot_nums(no_prompt)} 镜还没有运动提示词")
         no_frame = [
@@ -1466,12 +1541,17 @@ class VideoService:
             for row in picked
             if row.gen_mode == MODE_FIRST_FRAME
             and not reference_previous
+            and not template_reference
             and not _ready_rel_path(frames.get(row.image_job_id))
         ]
         if no_frame:
             problems.append(f"第 {_shot_nums(no_frame)} 镜的首帧还没渲出来")
         no_refs = [
-            row.sort_order for row in picked if row.gen_mode == MODE_REFERENCE and not refs[row.id]
+            row.sort_order
+            for row in picked
+            if row.gen_mode == MODE_REFERENCE
+            and not template_reference
+            and not refs[row.id]
         ]
         if no_refs:
             problems.append(
@@ -1490,6 +1570,12 @@ class VideoService:
                 )
         if problems:
             raise ValueError("；".join(problems) + "。先补齐再渲染")
+
+        template_paths = (
+            self._template_reference_paths(project, rows, picked, template, config)
+            if template is not None
+            else {}
+        )
 
         # 衔接对象逐镜现取，而不是入队前一次预算：同一批里前一镜刚建的那条新作业才是
         # 这一镜要接的东西——成片用的是各镜最新成功的片段，接一版已经被这次渲染作废的
@@ -1522,20 +1608,36 @@ class VideoService:
             images: List[Dict[str, str]] = []
             # 挂了参考视频就**不能再给首帧**：方舟直接 400（InvalidParameter，原话
             # "first/last frame content cannot be mixed with reference media content"）。
-            # 上一版成片本身承载了画面，首帧在这一档是冗余的，所以丢掉它而不是拒绝整批。
+            # 模板或上一版成片本身承载了画面，首帧在这一档是冗余的，所以丢掉它而不是拒绝整批。
             # 参考图档不受影响：图片 + 视频的组合参考是允许的。
-            if row.gen_mode == MODE_FIRST_FRAME and not reference_previous:
+            if (
+                row.gen_mode == MODE_FIRST_FRAME
+                and not reference_previous
+                and not template_reference
+            ):
                 images = [
                     {
                         "role": ROLE_FIRST_FRAME,
                         "rel_path": _ready_rel_path(frames.get(row.image_job_id)),
                     }
                 ]
-            elif row.gen_mode == MODE_REFERENCE:
+            elif row.gen_mode == MODE_REFERENCE or template_reference:
+                # 存量模板镜头可能仍标着 first_frame：只丢首帧，人物参考图必须保留，
+                # 否则“换成目标人物”的提示没有任何新人物形象可供模型参考。
                 images = [_video_reference_entry(path) for path in refs[row.id]]
-            # 剩下的只有 t2v：一张图都不给，给了就把纯文生变成了图生视频。
-            prompt = row.video_prompt
-            if reference_previous:
+            # 普通 t2v 不挂图；直接重制以项目里的最新要求为准，旧镜头提示词不再另行编辑。
+            prompt = (
+                str(project.requirement or "") if template_reference else row.video_prompt
+            )
+            if template is not None:
+                images.append(
+                    {
+                        "role": ROLE_REFERENCE_VIDEO,
+                        "rel_path": template_paths[row.id],
+                    }
+                )
+                prompt = _clamp_prompt(f"{TEMPLATE_REFERENCE_HINT}{prompt}")
+            elif reference_previous:
                 images.append(
                     {
                         "role": ROLE_REFERENCE_VIDEO,
@@ -1545,11 +1647,12 @@ class VideoService:
                 prompt = _clamp_prompt(f"{REFERENCE_PREVIOUS_HINT}{prompt}")
             ratio = str(params.get("ratio") or "9:16")
             # Seedance 2.5 的首帧/首尾帧档画幅跟着首帧图走，显式 ratio 上游直接 400；
-            # 「参考上一版」在 2.5 上可能被判成编辑/延长任务，那两类同样只收 adaptive。
+            # 参考视频在 2.5 上可能被判成编辑/延长任务，那两类同样只收 adaptive。
             # 2.0 及更早型号、以及纯文生（t2v）维持项目里的显式档位不变。
             frame_driven = (
                 row.gen_mode in (MODE_FIRST_FRAME, MODE_FIRST_LAST_FRAME)
                 or reference_previous
+                or template_reference
             )
             if frame_driven and _is_seedance_25(config.model_name):
                 ratio = "adaptive"
@@ -1590,7 +1693,7 @@ class VideoService:
         self._db.commit()
         logger.info(
             "video clips enqueued: project=%s owner=%s jobs=%s chained=%s materials=%s "
-            "characters=%s reference_previous=%s",
+            "characters=%s reference_previous=%s template_reference=%s",
             project.id,
             self._owner_id,
             len(created),
@@ -1598,6 +1701,7 @@ class VideoService:
             len(materials),
             len(cast_paths),
             reference_previous,
+            template_reference,
         )
         return created
 

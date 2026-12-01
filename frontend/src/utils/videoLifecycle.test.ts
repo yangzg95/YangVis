@@ -49,6 +49,18 @@ describe('videoLifecycleStage', () => {
     ).toMatchObject({ state: 'attention', hint: '模型超时', attention: 1 })
   })
 
+  it('直接重制不展示脚本与首帧阶段，但保留视频进度', () => {
+    const item = project({
+      creation_mode: 'template_remake',
+      clips: progress({ total: 1, active: 1 }),
+    })
+
+    expect(videoLifecycleStage(item, 'script')).toMatchObject({ text: '直接重制' })
+    expect(videoLifecycleStage(item, 'frames')).toMatchObject({ text: '无需首帧' })
+    expect(videoLifecycleStage(item, 'clips')).toMatchObject({ state: 'active', text: '渲染中' })
+    expect(hasActiveVideoWork(item)).toBe(true)
+  })
+
   it('区分无镜头、待渲染、部分完成和全部完成', () => {
     expect(videoLifecycleStage(project(), 'frames').state).toBe('empty')
     expect(

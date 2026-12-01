@@ -3093,6 +3093,8 @@ class VideoParams(BaseModel):
     # 串行（同项目一次只跑一条），且要先有前镜的成功片段才能渲后一镜。
     # 默认开：衔接不上（标识为空、模式不是首帧、前镜还没出片）时那一镜自己渲，不拦。
     chain_clips: bool = True
+    # 直接重制的内部派生文件索引：分镜序号 -> 项目目录里的切段路径，无独立表列。
+    template_segments: Dict[str, str] = Field(default_factory=dict)
 
 
 class VideoStyle(BaseModel):

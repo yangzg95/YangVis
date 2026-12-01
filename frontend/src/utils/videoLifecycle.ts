@@ -99,8 +99,14 @@ export function videoLifecycleStage(
   item: VideoProjectItem,
   stage: VideoLifecycleStage,
 ): VideoLifecycleView {
-  if (stage === 'script') return scriptStage(item)
-  if (stage === 'frames') return mediaStage(item.frames)
+  if (stage === 'script') {
+    if (item.creation_mode === 'template_remake') return view('done', '直接重制', 'blue')
+    return scriptStage(item)
+  }
+  if (stage === 'frames') {
+    if (item.creation_mode !== 'idea') return view('empty', '无需首帧')
+    return mediaStage(item.frames)
+  }
   if (stage === 'clips') return mediaStage(item.clips)
   return publishStage(item)
 }
