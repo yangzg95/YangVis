@@ -149,7 +149,7 @@
           <a-space :size="4" wrap>
             <a-button size="small" type="link" @click="openWorkbench(record)">工作台</a-button>
             <a-popconfirm
-              v-if="record.creation_mode === 'idea'"
+              v-if="['idea', 'hotspot_follow'].includes(record.creation_mode)"
               title="重新生成会整包替换创作卡、口播文案与全部分镜（含已保存内容），已渲出的首帧与片段将不再挂在新镜头上，确认继续？"
               ok-text="重新生成"
               cancel-text="取消"
@@ -189,7 +189,7 @@
       v-model:open="createModal.open"
       title="新建短视频"
       :confirm-loading="createModal.submitting"
-      :ok-text="createModal.creationMode === 'face_swap' ? '创建并试换' : createModal.creationMode === 'template_remake' ? '创建并直接重制' : '生成脚本'"
+      :ok-text="createOkText"
       :ok-button-props="{ disabled: Boolean(createReadinessHint) }"
       cancel-text="取消"
       width="640px"
@@ -199,10 +199,11 @@
         <a-form-item label="创建方式" required>
           <a-radio-group v-model:value="createModal.creationMode" button-style="solid" @change="onCreationModeChange">
             <a-radio-button value="idea">一句话生成</a-radio-button>
+            <a-radio-button value="hotspot_follow">热点跟拍</a-radio-button>
             <a-radio-button value="template_remake">模板重制</a-radio-button>
             <a-radio-button value="face_swap">原片换脸</a-radio-button>
           </a-radio-group>
-          <div class="hint">想法项目从文案生成分镜；模板重制不经过脚本，直接由视频模型参考原片重制；换脸保留原片动作与镜头，仅替换目标人脸。</div>
+          <div class="hint">热点跟拍只抽帧拆解题材、冲突与节奏，再用出场人物生成可编辑的原创分镜；模板重制才把原片交给视频模型直接参考。</div>
         </a-form-item>
         <a-alert v-if="createReadinessHint" type="warning" show-icon class="create-readiness" :message="createReadinessHint">
           <template #action><a-button size="small" type="primary" @click="goToSettings">去配置</a-button></template>
@@ -223,18 +224,21 @@
           <div class="hint">平台只影响策划师对节奏与时长的偏好，不写死任何平台规则。</div>
         </a-form-item>
         <template v-if="createModal.creationMode !== 'idea'">
-          <a-form-item label="视频模板" required>
+          <a-form-item :label="createModal.creationMode === 'hotspot_follow' ? '热点视频' : '视频模板'" required>
             <a-button block @click="templatePickerOpen = true">
-              <VideoCameraOutlined /> {{ selectedTemplate ? selectedTemplate.name : '从素材库选择一个视频模板' }}
+              <VideoCameraOutlined /> {{ selectedTemplate ? selectedTemplate.name : (createModal.creationMode === 'hotspot_follow' ? '从素材库选择或上传热点视频' : '从素材库选择一个视频模板') }}
             </a-button>
             <video v-if="selectedTemplate?.url" :src="selectedTemplate.url" class="create-template-video" controls preload="metadata" muted playsinline />
-            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '原片需由本站提供公网地址，供换脸服务拉取；请确保拥有使用权。' : '直接重制支持 4-60 秒模板；超过模型单段上限会自动均衡分段、顺序合成，不生成剧情文本或可编辑分镜。' }}</div>
+            <div v-if="createModal.creationMode === 'hotspot_follow'" class="hint">
+              源片时长不限：短热点扩写、长热点提炼，最终原创分镜目标为 5-60 秒。只抽取四帧做视觉结构分析，不转写原片音频，不把热点视频交给 Seedance；平台分享链接请先下载后上传。
+            </div>
+            <div v-else class="hint">{{ createModal.creationMode === 'face_swap' ? '原片需由本站提供公网地址，供换脸服务拉取；请确保拥有使用权。' : '直接重制支持 4-60 秒模板；超过模型单段上限会自动均衡分段、顺序合成，不生成剧情文本或可编辑分镜。' }}</div>
           </a-form-item>
           <a-form-item :label="createModal.creationMode === 'face_swap' ? '目标人物' : '出场人物'" required>
             <a-button block @click="castPickerOpen = true">
               <TeamOutlined /> {{ targetCastText || (createModal.creationMode === 'face_swap' ? '选择换入脸部的目标人物' : '从人物库选择出场人物') }}
             </a-button>
-            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '换脸只使用一个目标人物的清晰形象图。' : '所选人物的形象图会与模板视频一起交给视频模型，用于重新演绎目标人物。' }}</div>
+            <div class="hint">{{ createModal.creationMode === 'face_swap' ? '换脸只使用一个目标人物的清晰形象图。' : createModal.creationMode === 'hotspot_follow' ? '这些原创人物会进入策划与分镜；生成时只使用人物参考图，不沿用热点原片人物。' : '所选人物的形象图会与模板视频一起交给视频模型，用于重新演绎目标人物。' }}</div>
           </a-form-item>
         </template>
         <a-form-item v-if="createModal.creationMode === 'idea'" label="想法" required>
@@ -245,7 +249,7 @@
             placeholder="一句话说清这条片子要讲什么、给谁看。例如：教普通打工人三步做出老板看得懂的季度复盘"
           />
         </a-form-item>
-        <a-form-item v-if="createModal.creationMode === 'idea'" label="内容模式">
+        <a-form-item v-if="['idea', 'hotspot_follow'].includes(createModal.creationMode)" label="内容模式">
           <a-radio-group v-model:value="createModal.mode" button-style="solid" size="small" @change="onModeChange">
             <a-radio-button value="standard">单线表达</a-radio-button>
             <a-radio-button value="drama">剧情对手戏</a-radio-button>
@@ -301,6 +305,15 @@
           />
           <div class="hint">必填：这是近似重制，不是逐帧换脸；请同时写清保留什么、改变什么。</div>
         </a-form-item>
+        <a-form-item v-if="createModal.creationMode === 'hotspot_follow'" label="跟拍要求（可选）">
+          <a-textarea
+            v-model:value="createModal.requirement"
+            :rows="3"
+            :maxlength="512"
+            placeholder="例如：保留快速冲突和结尾反转，改成办公室场景，用所选角色写原创对白"
+          />
+          <div class="hint">只借鉴热点结构和节奏，不复刻真实人物、具体台词、品牌、音乐或标志性画面。</div>
+        </a-form-item>
         <a-form-item v-else-if="createModal.creationMode === 'idea'" label="补充要求（可选）">
           <a-input
             v-model:value="createModal.requirement"
@@ -319,7 +332,7 @@
           </a-form-item>
           <a-alert type="info" show-icon message="换脸服务配置" description="使用「模型与集成」中用途为「换脸」的配置，支持通用 HTTP 服务与火山 AI MediaKit。火山要求按量付费 AI MediaKit Key，输入会处理为最高 1080P MP4 与 JPEG / PNG 目标图；多人视频可能替换每帧最大的人脸。创建后自动开始 3 秒试换，确认效果后才能生成全片。" />
         </template>
-        <template v-if="createModal.creationMode === 'idea' && createModal.mode === 'drama' && createModal.story">
+        <template v-if="['idea', 'hotspot_follow'].includes(createModal.creationMode) && createModal.mode === 'drama' && createModal.story">
           <a-form-item label="一句话故事" required>
             <a-textarea
               v-model:value="createModal.story.logline"
@@ -441,6 +454,7 @@ const simpleEmpty = Empty.PRESENTED_IMAGE_SIMPLE
 const projects = ref<VideoProjectItem[]>([])
 const loading = ref(false)
 const chatReady = ref(true)
+const chatSupportsVision = ref(false)
 const imageReady = ref(true)
 const videoReady = ref(true)
 const faceSwapReady = ref(true)
@@ -542,11 +556,20 @@ const selectedTemplate = computed(() =>
 const targetCastText = computed(() =>
   createModal.characterIds.map((id) => characters.value.find((item) => String(item.id) === id)?.name || `人物 #${id}`).join('、'),
 )
+const createOkText = computed(() => ({
+  idea: '生成脚本',
+  hotspot_follow: '拆解并生成原创分镜',
+  template_remake: '创建并直接重制',
+  face_swap: '创建并试换',
+}[createModal.creationMode]))
 const createReadinessHint = computed(() => {
   if (!readinessLoaded.value || readinessLoading.value) return '正在检查模型配置，请稍候'
   const missing: string[] = []
   if (createModal.creationMode === 'idea') {
     if (!chatReady.value) missing.push('对话')
+  } else if (createModal.creationMode === 'hotspot_follow') {
+    if (!chatReady.value) missing.push('对话')
+    if (!chatSupportsVision.value) missing.push('支持图片理解的对话模型')
   } else if (createModal.creationMode === 'template_remake') {
     if (!videoReady.value) missing.push('视频')
     if (!capacity.value?.video_reference_ready) missing.push('公网媒体地址（PUBLIC_MEDIA_BASE_URL）')
@@ -707,6 +730,7 @@ async function loadReadiness() {
   try {
     const [status, mediaCapacity] = await Promise.all([settingsApi.status(), videosApi.capacity()])
     chatReady.value = status.chat.ready
+    chatSupportsVision.value = Boolean(status.chat.supports_vision)
     imageReady.value = status.image.ready
     videoReady.value = status.video.ready
     faceSwapReady.value = status.face_swap.ready
@@ -714,6 +738,7 @@ async function loadReadiness() {
   } catch {
     // 新建前置条件不可猜：读不到明确拦住模板/换脸，避免提交后才暴露缺配置。
     chatReady.value = false
+    chatSupportsVision.value = false
     imageReady.value = false
     videoReady.value = false
     faceSwapReady.value = false
@@ -753,6 +778,8 @@ async function onCreate() {
     return
   }
   const isIdea = createModal.creationMode === 'idea'
+  const isHotspot = createModal.creationMode === 'hotspot_follow'
+  const isStory = isIdea || isHotspot
   const isFaceSwap = createModal.creationMode === 'face_swap'
   if (isIdea && !createModal.idea.trim()) {
     message.warning('请先写一句想法')
@@ -780,7 +807,7 @@ async function onCreate() {
     message.warning('请确认目标人物本人授权与模板视频使用权')
     return
   }
-  if (isIdea && createModal.mode === 'drama') {
+  if (isStory && createModal.mode === 'drama') {
     if (!createModal.story?.logline.trim()) {
       message.warning('剧情模式先写一句故事主线')
       return
@@ -797,16 +824,18 @@ async function onCreate() {
       idea: isIdea ? createModal.idea.trim() : '',
       title: createModal.title.trim() || undefined,
       platform: createModal.platform,
-      ...(isIdea
+      ...(!isIdea
+        ? { template_material_id: createModal.templateMaterialId! }
+        : {}),
+      ...(isStory
         ? {
-            duration_s: createModal.durationS ?? undefined,
+            ...(isIdea ? { duration_s: createModal.durationS ?? undefined } : {}),
             requirement: createModal.requirement.trim() || undefined,
             character_ids: createModal.characterIds,
             mode: createModal.mode,
             story: createModal.mode === 'drama' ? createModal.story ?? undefined : undefined,
           }
         : {
-            template_material_id: createModal.templateMaterialId!,
             character_ids: createModal.characterIds,
             requirement: createModal.creationMode === 'template_remake' ? createModal.requirement.trim() : undefined,
           }),
@@ -824,9 +853,11 @@ async function onCreate() {
     message.success(
       isFaceSwap
         ? '项目已创建，已自动开始 3 秒试换'
-        : isIdea
-          ? '已开始生成脚本，稍后在工作台里逐镜调整'
-          : '已把模板和人物交给视频模型，开始直接重制',
+        : isHotspot
+          ? '已开始拆解热点并生成原创分镜，原片不会进入视频生成'
+          : isIdea
+            ? '已开始生成脚本，稍后在工作台里逐镜调整'
+            : '已把模板和人物交给视频模型，开始直接重制',
     )
     openWorkbench(created)
     await load()
@@ -864,7 +895,7 @@ function platformText(platform: VideoPlatform | string): string {
 }
 
 function creationModeLabel(mode: VideoCreationMode): string {
-  return { idea: '一句话生成', template_remake: '模板重制', face_swap: '原片换脸' }[mode] || mode
+  return { idea: '一句话生成', hotspot_follow: '热点跟拍', template_remake: '模板重制', face_swap: '原片换脸' }[mode] || mode
 }
 
 onMounted(() => {

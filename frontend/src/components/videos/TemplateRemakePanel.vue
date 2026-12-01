@@ -42,7 +42,7 @@
             <div class="hint">关闭时生成无声片段；开启后成片保留模型音轨，不再叠加 TTS。是否可用取决于当前视频型号。</div>
           </a-form-item>
         </a-form>
-        <a-button type="primary" :loading="submitting" :disabled="Boolean(renderHint)" @click="render">
+        <a-button type="primary" :loading="submitting" :disabled="Boolean(renderHint)" @click="render()">
           <VideoCameraOutlined /> {{ jobs.length ? '保存要求并重新重制全部段' : '开始直接重制' }}
         </a-button>
         <div v-if="renderHint" class="hint">{{ renderHint }}</div>
@@ -64,6 +64,16 @@
               <div class="job-row"><span>大小</span><span>{{ item.video_job.file_size ? fmtSize(item.video_job.file_size) : '—' }}</span></div>
               <a-alert v-if="item.video_job.error_msg" type="error" show-icon class="job-error" :message="item.video_job.error_msg" />
               <a-button v-if="isActive(item.video_job)" size="small" danger @click="cancel(item.video_job.id)">取消这一段</a-button>
+              <a-button
+                v-else-if="canRerender(item.video_job)"
+                size="small"
+                :loading="submitting"
+                :disabled="Boolean(renderHint)"
+                :title="renderHint"
+                @click="render(item.id)"
+              >
+                <ReloadOutlined /> 重新渲染这一段
+              </a-button>
             </div>
           </article>
         </div>
@@ -97,7 +107,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { DownloadOutlined, VideoCameraOutlined } from '@ant-design/icons-vue'
+import { DownloadOutlined, ReloadOutlined, VideoCameraOutlined } from '@ant-design/icons-vue'
 import { message } from 'ant-design-vue'
 import { videosApi, type Character, type MediaJob, type VideoProjectDetail, type VideoShot } from '@/api'
 import { errorText } from '@/utils/errors'
@@ -142,6 +152,10 @@ function isActive(item?: MediaJob | null): boolean {
   return Boolean(item && ACTIVE.includes(item.status))
 }
 
+function canRerender(item?: MediaJob | null): boolean {
+  return Boolean(item && ['failed', 'cancelled', 'expired'].includes(item.status))
+}
+
 function jobColor(item?: MediaJob | null): string {
   return ({
     queued: 'default', running: 'processing', downloading: 'processing', succeeded: 'success',
@@ -178,7 +192,7 @@ function jobText(item?: MediaJob | null): string {
   return { queued: '排队中', running: '重制中', downloading: '转存中', succeeded: '已完成', failed: '失败', cancelled: '已取消', expired: '超时未完成' }[item.status] || item.status
 }
 
-async function render() {
+async function render(shotId?: number) {
   if (renderHint.value) return
   submitting.value = true
   try {
@@ -189,8 +203,12 @@ async function render() {
     emit('updated', saved)
     const targetIds = saved.shots.map((item) => item.id).filter((id): id is number => Boolean(id))
     if (targetIds.length !== saved.shots.length || !targetIds.length) throw new Error('重制任务尚未初始化')
-    emit('updated', await videosApi.renderClips(props.detail.id, targetIds))
-    message.success(`已按最新要求开始直接重制，共 ${targetIds.length} 段`)
+    const submitIds = shotId === undefined ? targetIds : targetIds.filter((id) => id === shotId)
+    if (!submitIds.length) throw new Error('这一段已不存在，请刷新后重试')
+    emit('updated', await videosApi.renderClips(props.detail.id, submitIds))
+    message.success(shotId === undefined
+      ? `已按最新要求开始直接重制，共 ${submitIds.length} 段`
+      : '已按最新要求开始重新渲染这一段')
   } catch (err) {
     message.error(errorText(err, '重制发起失败'))
   } finally {

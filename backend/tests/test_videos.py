@@ -83,6 +83,7 @@ from app.services.videos.normalize import (
 from app.services.videos import service as video_service
 from app.services.videos.service import VideoService, _script_inputs
 from app.services.workflows import (
+    RUN_FAILED,
     RUN_PENDING,
     RUN_RUNNING,
     RUN_SUCCEEDED,
@@ -2833,6 +2834,229 @@ def _template_project(
     return _service(db).create_project(**fields)
 
 
+def _hotspot_project(
+    db,
+    template,
+    character,
+    monkeypatch,
+    *,
+    start_run=False,
+    vision=True,
+    source_duration=12,
+    **overrides,
+):
+    config = db.scalar(select(ModelConfig).where(ModelConfig.purpose == ModelPurpose.CHAT.value))
+    config.supports_vision = vision
+    db.commit()
+    monkeypatch.setattr(video_service, "probe_video_duration", lambda path: source_duration)
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "")
+    fields = {
+        "title": None,
+        "platform": "douyin",
+        "idea": "",
+        "duration_s": None,
+        "requirement": "保留冲突节奏，改成原创办公室剧情",
+        "style": None,
+        "params": None,
+        "character_ids": [str(character.id)],
+        "creation_mode": "hotspot_follow",
+        "template_material_id": template.id,
+        "mode": "standard",
+        "start_run": start_run,
+    }
+    fields.update(overrides)
+    return _service(db).create_project(**fields)
+
+
+def test_hotspot_creation_requires_vision_and_creates_no_media_job(db, monkeypatch):
+    template = _video_material(db, "热点.mp4")
+    character = _character(db, asset_id="asset-20260720211757-qnrdr")
+
+    with pytest.raises(ValueError, match="图片理解"):
+        _hotspot_project(db, template, character, monkeypatch, start_run=True, vision=False)
+    assert db.scalar(select(func.count(VideoProject.id))) == 0
+
+    project = _hotspot_project(db, template, character, monkeypatch, start_run=True)
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+    assert project.creation_mode == "hotspot_follow"
+    assert project.template_material_id == template.id
+    assert project.idea == "热点跟拍：热点.mp4"
+    assert project.brief["duration_s"] == 12
+    assert run is not None and run.status == RUN_PENDING
+    assert _service(db).shots_of(project.id) == []
+    assert db.scalar(select(func.count(MediaJob.id))) == 0
+    assert _service(db).to_item(project).status == SUBJECT_ANALYZING
+
+
+@pytest.mark.parametrize(
+    ("source_duration", "target_duration"),
+    [(1, 5), (4, 5), (12, 12), (95, 60), (600, 60)],
+)
+def test_hotspot_source_duration_is_not_direct_reference_limit(
+    db, monkeypatch, source_duration, target_duration
+):
+    project = _hotspot_project(
+        db,
+        _video_material(db),
+        _character(db),
+        monkeypatch,
+        start_run=False,
+        source_duration=source_duration,
+    )
+
+    assert project.brief["duration_s"] == target_duration
+    assert project.template_material_id is not None
+    assert db.scalar(select(func.count(MediaJob.id))) == 0
+
+
+def test_hotspot_workflow_creates_editable_shots_without_source_video(db, monkeypatch):
+    template = _video_material(db, "热点.mp4")
+    character = _character(db, asset_id="asset-20260720211757-qnrdr")
+    project = _hotspot_project(db, template, character, monkeypatch, start_run=True)
+    service = _service(db)
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+    calls = []
+
+    async def analyze(config, path, requirement):
+        calls.append(requirement)
+        return "开场快速抛冲突，中段两次升级，结尾用动作回收。"
+
+    async def finish(_db, owner_id, run_id, *, step_key):
+        assert step_key == "script"
+        return SimpleNamespace(
+            parsed={
+                "title": "原创办公室交锋",
+                "narration": "两位同事围绕临时需求展开对手戏。",
+                "tags": ["原创剧情"],
+                "cover_prompt": "办公室双人近景",
+                "shots": [_shot({"gen_mode": MODE_REFERENCE})],
+            }
+        )
+
+    monkeypatch.setattr(video_service, "analyze_hotspot", analyze)
+    monkeypatch.setattr(video_service, "finish_builtin_step", finish)
+    asyncio.run(service.run_script(project.id))
+
+    rows = service.shots_of(project.id)
+    assert len(rows) == 1
+    assert project.template_analysis.startswith("开场快速抛冲突")
+    assert calls == ["保留冲突节奏，改成原创办公室剧情"]
+    assert project.template_analysis in run.inputs["template_note"]
+    detail = service.to_detail(project)
+    assert detail.hotspot_analysis == project.template_analysis
+    assert detail.template_url.endswith(template.rel_path)
+
+    _video_model(db)
+    job = service.render_clips(project.id, [])[0]
+    assert job.request["images"] == [
+        {"role": ROLE_REFERENCE_IMAGE, "asset_id": character.asset_id}
+    ]
+    assert all(item.get("role") != ROLE_REFERENCE_VIDEO for item in job.request["images"])
+    assert all(item.get("rel_path") != template.rel_path for item in job.request["images"])
+    assert "@视频1" not in job.request["prompt"]
+
+
+def test_hotspot_analysis_is_cached_and_invalidated_by_new_requirement(db, monkeypatch):
+    template = _video_material(db)
+    character = _character(db)
+    project = _hotspot_project(db, template, character, monkeypatch, start_run=True)
+    service = _service(db)
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+    calls = []
+
+    async def analyze(config, path, requirement):
+        calls.append(requirement)
+        return "热点结构分析"
+
+    monkeypatch.setattr(video_service, "analyze_hotspot", analyze)
+    asyncio.run(service._prepare_hotspot_analysis(project, run))
+    asyncio.run(service._prepare_hotspot_analysis(project, run))
+
+    assert len(calls) == 1
+    assert project.template_analysis == "热点结构分析"
+    assert run.inputs["template_note"].endswith("热点结构分析\n\n")
+
+    service.update_project(project.id, requirement="改成菜市场原创对手戏")
+    db.refresh(project)
+    assert project.template_analysis is None
+
+
+def test_hotspot_start_script_invalidates_changed_requirement(db, monkeypatch):
+    project = _hotspot_project(
+        db, _video_material(db), _character(db), monkeypatch, start_run=False
+    )
+    project.template_analysis = "旧分析"
+    db.commit()
+
+    _service(db).start_script(project.id, requirement="保留三拍节奏，换成校园")
+    db.refresh(project)
+    assert project.template_analysis is None
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+    assert run is not None
+
+
+def test_hotspot_http_create_queues_script_task(client, db, monkeypatch):
+    config = db.scalar(select(ModelConfig).where(ModelConfig.purpose == ModelPurpose.CHAT.value))
+    config.supports_vision = True
+    db.commit()
+    template = _video_material(db, "热点.mp4")
+    character = _character(db)
+    monkeypatch.setattr(video_service, "probe_video_duration", lambda path: 12)
+    calls = []
+
+    async def fake_script_task(owner_id, project_id, expected_mode):
+        calls.append((owner_id, project_id, expected_mode))
+
+    monkeypatch.setattr("app.routers.videos._script_task", fake_script_task)
+
+    response = client.post(
+        "/api/office/videos",
+        json={
+            "title": "热点原创跟拍",
+            "platform": "douyin",
+            "creation_mode": "hotspot_follow",
+            "idea": "",
+            "template_material_id": template.id,
+            "character_ids": [str(character.id)],
+            "requirement": "保留快节奏，写原创对白",
+            "mode": "standard",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 0 and body["message"] == "已开始拆解热点并生成原创分镜"
+    project_id = body["data"]["id"]
+    assert body["data"]["creation_mode"] == "hotspot_follow"
+    assert calls == [(OWNER, project_id, "standard")]
+    assert db.scalar(select(func.count(MediaJob.id))) == 0
+
+
+def test_hotspot_preprocess_failure_finishes_pending_run(db, monkeypatch):
+    project = _hotspot_project(
+        db,
+        _video_material(db),
+        _character(db),
+        monkeypatch,
+        start_run=True,
+    )
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+
+    async def broken_analysis(config, path, requirement):
+        raise ValueError("热点视频抽帧失败：Option not found")
+
+    monkeypatch.setattr(video_service, "analyze_hotspot", broken_analysis)
+    asyncio.run(_service(db).run_script(project.id))
+    db.refresh(run)
+
+    assert run.status == RUN_FAILED
+    assert "Option not found" in run.error_msg
+    assert run.started_at is not None and run.finished_at is not None
+    assert run.elapsed_ms is not None
+    item = _service(db).to_item(project)
+    assert item.status == SUBJECT_ERROR and "Option not found" in item.error_msg
+
+
 def _face_project(db, template, character, monkeypatch, *, duration: int = 12, **overrides):
     monkeypatch.setattr(video_service, "probe_video_duration", lambda path: duration)
     fields = {
@@ -2864,6 +3088,14 @@ def _succeed_job(db, job: MediaJob) -> None:
     db.commit()
 
 
+def _fake_template_cut(monkeypatch) -> None:
+    monkeypatch.setattr(
+        video_service,
+        "cut_template_segment",
+        lambda project_id, _source, **_: media_store.store_blob(project_id, MP4).rel_path,
+    )
+
+
 def test_template_project_requires_owned_video_and_supported_duration(db, monkeypatch):
     character = _character(db)
     foreign = _video_material(db, owner_id=OTHER)
@@ -2886,6 +3118,7 @@ def test_template_project_requires_owned_video_and_supported_duration(db, monkey
 
 def test_template_direct_creation_queues_video_without_script(db, monkeypatch):
     monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _fake_template_cut(monkeypatch)
     _video_model(db)
     template = _video_material(db)
     character = _character(db, asset_id="asset-20260720211757-qnrdr")
@@ -2900,15 +3133,20 @@ def test_template_direct_creation_queues_video_without_script(db, monkeypatch):
     assert db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id))) is None
     job = db.get(MediaJob, rows[0].video_job_id)
     assert job.status == JOB_QUEUED
-    assert job.request["images"] == [
-        {"role": ROLE_REFERENCE_IMAGE, "asset_id": character.asset_id},
-        {"role": ROLE_REFERENCE_VIDEO, "rel_path": template.rel_path},
-    ]
+    assert job.request["images"][0] == {
+        "role": ROLE_REFERENCE_IMAGE,
+        "asset_id": character.asset_id,
+    }
+    reference = job.request["images"][1]
+    assert reference["role"] == ROLE_REFERENCE_VIDEO
+    assert reference["rel_path"].startswith(f"videos/{project.id}/")
+    assert reference["rel_path"] != template.rel_path
     assert "保留开场节奏，换成办公室场景" in job.request["prompt"]
 
 
 def test_template_direct_render_uses_latest_requirement_and_keeps_character(db, monkeypatch):
     monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _fake_template_cut(monkeypatch)
     template = _video_material(db)
     character = _character(db, asset_id="asset-20260720211757-qnrdr")
     project = _template_project(db, template, character, monkeypatch)
@@ -2934,6 +3172,7 @@ def test_template_direct_render_uses_latest_requirement_and_keeps_character(db, 
 
 def test_template_video_is_sufficient_without_character_images(db, monkeypatch):
     monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _fake_template_cut(monkeypatch)
     template = _video_material(db)
     character = _character(db)
     project = _template_project(db, template, character, monkeypatch)
@@ -2945,9 +3184,11 @@ def test_template_video_is_sufficient_without_character_images(db, monkeypatch):
 
     job = service.render_clips(project.id, [shot.id])[0]
 
-    assert job.request["images"] == [
-        {"role": ROLE_REFERENCE_VIDEO, "rel_path": template.rel_path}
-    ]
+    assert len(job.request["images"]) == 1
+    reference = job.request["images"][0]
+    assert reference["role"] == ROLE_REFERENCE_VIDEO
+    assert reference["rel_path"].startswith(f"videos/{project.id}/")
+    assert reference["rel_path"] != template.rel_path
 
 
 def test_template_long_video_automatically_segments_and_reuses_cache(db, monkeypatch):
@@ -2983,6 +3224,7 @@ def test_template_long_video_automatically_segments_and_reuses_cache(db, monkeyp
         "1": first_paths[0],
         "2": first_paths[1],
     }
+    assert project.params["template_segments_no_audio"] is True
 
     params = dict(project.params)
     params["generate_audio"] = True
@@ -2994,6 +3236,41 @@ def test_template_long_video_automatically_segments_and_reuses_cache(db, monkeyp
     publish = service.compose_publish(project.id)
     assert publish.request["sources"] == [job.rel_path for job in second]
     assert publish.request["native_audio"] is True
+
+
+def test_template_legacy_cached_segments_are_recut_without_audio(db, monkeypatch):
+    monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _video_model(db, model_name=SEEDANCE_25)
+    template = _video_material(db)
+    project = _template_project(
+        db, template, _character(db), monkeypatch, source_duration=31
+    )
+    service = _service(db)
+    rows = service.shots_of(project.id)
+    old_first = media_store.store_blob(project.id, MP4).rel_path
+    old_second = media_store.store_blob(project.id, MP4).rel_path
+    project.params = {
+        **(project.params or {}),
+        "template_segments": {"1": old_first, "2": old_second},
+        "template_segments_no_audio": False,
+    }
+    db.commit()
+    calls = []
+
+    def cut(project_id, source, *, start_s, duration_s):
+        calls.append((start_s, duration_s))
+        return media_store.store_blob(project_id, MP4).rel_path
+
+    monkeypatch.setattr(video_service, "cut_template_segment", cut)
+
+    service.render_clips(project.id, [rows[1].id])
+    db.refresh(project)
+    assert calls == [(16, 15)]
+    assert set(project.params["template_segments"]) == {"2"}
+    assert project.params["template_segments_no_audio"] is True
+
+    service.render_clips(project.id, [rows[0].id])
+    assert calls == [(16, 15), (0, 16)], "未选中的旧带音轨片段不能被误标为无声"
 
 
 def test_template_long_creation_failure_cleans_segment_files(db, monkeypatch):
@@ -3026,6 +3303,7 @@ def test_template_long_creation_failure_cleans_segment_files(db, monkeypatch):
 
 def test_template_reference_uses_adaptive_ratio_for_seedance_25(db, monkeypatch):
     monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
+    _fake_template_cut(monkeypatch)
     project = _template_project(db, _video_material(db), _character(db), monkeypatch)
     _video_model(db, model_name=SEEDANCE_25)
     service = _service(db)
@@ -3236,6 +3514,7 @@ def test_face_http_render_rejects_duplicate_and_returns_latest_jobs(client, db, 
 def test_template_http_create_skips_chat_and_queues_direct(client, db, monkeypatch):
     monkeypatch.setattr(video_service.settings, "PUBLIC_MEDIA_BASE_URL", "https://media.example.com")
     monkeypatch.setattr(video_service, "probe_video_duration", lambda path: 12)
+    _fake_template_cut(monkeypatch)
     _video_model(db)
     template = _video_material(db)
     character = _character(db)

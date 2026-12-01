@@ -209,6 +209,19 @@
       </aside>
 
       <section class="wb-editor">
+        <a-alert
+          v-if="isHotspot"
+          type="info"
+          show-icon
+          class="hotspot-note"
+          :message="`热点跟拍 · ${latestDetail?.template_name || '源视频'}`"
+        >
+          <template #description>
+            <div>原片只用于四帧结构分析，不进入 Seedance；以下文字仅供原创策划参考。</div>
+            <pre v-if="latestDetail?.hotspot_analysis" class="hotspot-analysis">{{ latestDetail.hotspot_analysis }}</pre>
+            <div v-else>{{ generating ? '正在抽帧拆解热点，随后生成原创分镜…' : '还没有结构分析；重新生成脚本时会先完成热点拆解。' }}</div>
+          </template>
+        </a-alert>
         <a-tabs v-model:activeKey="editorTab" size="small" class="wb-tabs">
           <a-tab-pane key="shot" tab="这一镜">
             <a-form v-if="current" layout="vertical" class="pane-form">
@@ -1134,7 +1147,7 @@
           <!-- 脚本生成是两步串行：网关日志按调用分行，这里给整条的分解 -->
           <div v-if="scriptRun" class="job-meta">
             <div class="job-kind">
-              脚本生成
+              {{ isHotspot ? '热点拆解与脚本生成' : '脚本生成' }}
               <a-button type="link" size="small" class="job-kind-link" @click="goToScriptRun">
                 运行详情
               </a-button>
@@ -1167,7 +1180,7 @@
               </template>
             </a-alert>
             <div class="hint">
-              先定钩子与结构，再照它切镜，两步串行。网关日志一次调用一行，只看一行会少算前一步。
+              {{ isHotspot ? '先抽帧分析热点结构，再定钩子与原创分镜；热点原片不会进入视频生成。' : '先定钩子与结构，再照它切镜，两步串行。网关日志一次调用一行，只看一行会少算前一步。' }}
             </div>
           </div>
 
@@ -1604,7 +1617,8 @@ const faceSwap = ref<VideoFaceSwapInfo | null>(null)
 const latestDetail = ref<VideoProjectDetail | null>(null)
 const isFaceSwap = computed(() => creationMode.value === 'face_swap')
 const isTemplateRemake = computed(() => creationMode.value === 'template_remake')
-const isIdea = computed(() => creationMode.value === 'idea')
+const isHotspot = computed(() => creationMode.value === 'hotspot_follow')
+const isIdea = computed(() => ['idea', 'hotspot_follow'].includes(creationMode.value))
 const genModeOptions = computed(() => isTemplateRemake.value
   ? GEN_MODE_OPTIONS.filter((item) => item.value === 'reference')
   : GEN_MODE_OPTIONS)
@@ -3492,6 +3506,19 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
 </script>
 
 <style scoped>
+.hotspot-note {
+  margin-bottom: 10px;
+}
+
+.hotspot-analysis {
+  max-height: 260px;
+  margin: 8px 0 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
 .workbench {
   display: flex;
   flex-direction: column;

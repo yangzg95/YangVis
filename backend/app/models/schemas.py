@@ -3044,7 +3044,7 @@ class AppMessageItem(BaseModel):
 # 这三档白名单直接抄方舟的入参取值（词表在 ``services/media/__init__.py``）：
 # 界面上选出来的值要能原样进请求体，中间不翻译。
 VideoPlatform = Literal["douyin", "kuaishou", "other"]
-VideoCreationMode = Literal["idea", "template_remake", "face_swap"]
+VideoCreationMode = Literal["idea", "hotspot_follow", "template_remake", "face_swap"]
 VideoGenMode = Literal["t2v", "first_frame", "first_last_frame", "reference"]
 VideoRatio = Literal["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
 VideoResolution = Literal["480p", "720p", "1080p"]
@@ -3095,6 +3095,8 @@ class VideoParams(BaseModel):
     chain_clips: bool = True
     # 直接重制的内部派生文件索引：分镜序号 -> 项目目录里的切段路径，无独立表列。
     template_segments: Dict[str, str] = Field(default_factory=dict)
+    # 旧缓存可能带原片音轨；只有重切后的整份索引才能标记为无声参考片段。
+    template_segments_no_audio: bool = False
 
 
 class VideoStyle(BaseModel):
@@ -3605,6 +3607,8 @@ class VideoProjectDetail(VideoProjectItem):
     template_material_id: Optional[int] = None
     template_url: str = ""
     template_name: str = ""
+    # 热点跟拍的抽帧结构分析文本；其他创建模式为空。
+    hotspot_analysis: str = ""
     face_swap: Optional[VideoFaceSwapInfo] = None
     shots: List[VideoShotOut] = Field(default_factory=list)
     # 当前项目的剧情体检：随 brief / 角色 / 分镜实时计算，不读历史运行快照。
@@ -3614,7 +3618,7 @@ class VideoProjectDetail(VideoProjectItem):
 
 
 class VideoProjectCreate(BaseModel):
-    """新建想法项目、模板重制项目或原片换脸项目。"""
+    """新建想法、热点跟拍、模板重制或原片换脸项目。"""
 
     title: Optional[str] = Field(default=None, max_length=128)
     platform: VideoPlatform = "douyin"

@@ -109,6 +109,7 @@ from app.services.videos.normalize import (
     shots_from_model,
     text_of,
 )
+from app.services.videos.hotspot import analyze_hotspot
 from app.services.videos.probe import probe_video_duration
 from app.services.videos.remake import cut_template_segment, plan_template_segments
 from app.services.workflows.builtin import finish_builtin_step, start_builtin
@@ -121,11 +122,14 @@ from app.services.workflows.runs import (
     subject_state,
 )
 from app.services.workflows import (
+    RUN_PENDING,
+    RUN_RUNNING,
     RUN_SUCCEEDED,
     STEP_SUCCEEDED,
     SUBJECT_UPLOADED,
     SUBJECT_VIDEO_PROJECT,
 )
+from app.timeutil import db_now
 
 logger = logging.getLogger("yangvis.videos")
 
@@ -253,6 +257,21 @@ def _style_note(style: Dict[str, Any]) -> str:
     return f"全片风格（每一镜的提示词都要贴住它）：{'；'.join(parts)}\n\n" if parts else ""
 
 
+def _hotspot_note(project: VideoProject) -> str:
+    if project.creation_mode != "hotspot_follow":
+        return ""
+    analysis = str(project.template_analysis or "").strip()
+    if not analysis:
+        return ""
+    return (
+        "热点跟拍模式：以下结论来自热点视频的本地抽帧视觉理解，不是原视频引用。"
+        "只借鉴题材机制、冲突、节奏与镜头组织，按本项目角色和用户要求重新创作。"
+        "不得识别或复刻真实人物、具体作品角色、品牌、原台词、音乐、字幕和标志性画面；"
+        "不要把源视频写进任何镜头素材引用，也不要承诺逐镜或逐帧还原。\n\n"
+        f"热点结构分析（仅作为原创策划参考）：\n{analysis}\n\n"
+    )
+
+
 def _script_inputs(
     project: VideoProject, brief_note: str = "", characters_note: str = ""
 ) -> Dict[str, str]:
@@ -288,8 +307,8 @@ def _script_inputs(
             f"用户的补充要求：{project.requirement}\n\n" if project.requirement else ""
         ),
         "brief_note": brief_note,
-        # 模板重制已改为视频模型直接生成，不再进入这条脚本工作流。
-        "template_note": "",
+        # 热点跟拍只注入抽帧结构分析；直接模板重制不进入这条脚本工作流。
+        "template_note": _hotspot_note(project),
         "max_shots": str(settings.VIDEO_MAX_SHOTS),
     }
 
@@ -500,6 +519,15 @@ class VideoService:
         """脚本阶段的门槛：得先有一份验证过的默认对话模型（与简历、幻灯片同一约定）。"""
         return require_chat_model(self._db, self._owner_id)
 
+    def require_vision_chat_config(self) -> ModelConfig:
+        config = self.require_chat_config()
+        if not config.supports_vision:
+            raise ValueError(
+                f"对话模型「{config.title}」未开启图片理解，无法拆解热点视频；"
+                "请到「系统设置 → 模型管理」勾选「图片理解」"
+            )
+        return config
+
     def require_image_config(self) -> ModelConfig:
         """渲染阶段的门槛：媒体配置要求**已经通过探测**，理由见 :func:`resolve_media_config`。"""
         return media_jobs.resolve_media_config(self._db, self._owner_id, KIND_IMAGE)
@@ -542,17 +570,15 @@ class VideoService:
         template: MaterialAsset,
         config: ModelConfig,
     ) -> Dict[int, str]:
-        """短模板用原片；长模板按创建时规划的时间段切出并缓存项目级派生文件。"""
+        """按创建时规划的时间段切出无声参考片段，并缓存项目级派生文件。"""
         limit = self._template_segment_limit(config)
         source = settings.upload_media_path / str(template.rel_path)
         duration = probe_video_duration(source)
-        if len(rows) == 1:
-            if duration > limit:
-                raise ValueError(
-                    f"模板实际约 {duration} 秒，超过当前单段 {limit} 秒参考视频上限；"
-                    "请用当前版本重新创建项目以自动分段，本次未提交计费任务"
-                )
-            return {rows[0].id: str(template.rel_path)}
+        if len(rows) == 1 and duration > limit:
+            raise ValueError(
+                f"模板实际约 {duration} 秒，超过当前单段 {limit} 秒参考视频上限；"
+                "请用当前版本重新创建项目以自动分段，本次未提交计费任务"
+            )
 
         if any(row.duration_s > limit for row in rows):
             raise ValueError(
@@ -562,6 +588,11 @@ class VideoService:
         params = dict(project.params or {})
         cached = dict(params.get("template_segments") or {})
         changed = False
+        if not params.get("template_segments_no_audio"):
+            # 旧缓存保留了原片音轨。清掉整份索引再按需重切，不能只重渲一镜就把其余
+            # 未处理的旧片段也标成无声。旧文件留作历史作业凭证，随项目删除一起清理。
+            changed = bool(cached)
+            cached = {}
         for row in picked:
             key = str(row.sort_order)
             rel_path = str(cached.get(key) or "")
@@ -580,6 +611,7 @@ class VideoService:
             changed = True
         if changed:
             params["template_segments"] = cached
+            params["template_segments_no_audio"] = True
             project.params = params
             self._db.commit()
         return {
@@ -661,7 +693,7 @@ class VideoService:
         start_run: bool = True,
     ) -> VideoProject:
         """落项目行；换脸项目同时建立原片单镜并自动提交 3 秒试换。"""
-        if creation_mode not in ("idea", "template_remake", "face_swap"):
+        if creation_mode not in ("idea", "hotspot_follow", "template_remake", "face_swap"):
             raise ValueError("未知的短视频创建模式")
         clean_idea = (idea or "").strip()
         clean_requirement = (requirement or "").strip()
@@ -675,8 +707,22 @@ class VideoService:
         face_options: Optional[VideoFaceSwapOptions] = None
         source_duration = 0
         template_plan: List[Dict[str, int]] = []
-        if creation_mode in ("template_remake", "face_swap"):
+        if creation_mode in ("hotspot_follow", "template_remake", "face_swap"):
             template = self._template_asset(template_material_id)
+        if creation_mode == "hotspot_follow":
+            if not normalized_cast:
+                raise ValueError("热点跟拍至少选择一个原创出场人物")
+            if start_run:
+                self.require_vision_chat_config()
+            source_duration = probe_video_duration(
+                settings.upload_media_path / str(template.rel_path)
+            )
+            if source_duration < 1:
+                raise ValueError("无法读取热点视频时长，请重新上传完整素材")
+            # 热点原片只抽帧分析，不受直接重制的参考视频时长限制；源片很短就扩写，
+            # 很长就提炼。这里只约束最终原创分镜的目标时长（VideoBrief 为 5-60 秒）。
+            source_duration = max(5, min(source_duration, 60))
+            clean_idea = clean_idea or f"热点跟拍：{template.name}"
         if creation_mode == "template_remake":
             if not normalized_cast:
                 raise ValueError("请选择要出镜或换入的目标人物")
@@ -718,8 +764,12 @@ class VideoService:
 
         brief = (
             VideoBrief(
-                mode="drama" if creation_mode == "idea" and mode == "drama" else "standard",
-                story=story if creation_mode == "idea" and mode == "drama" else None,
+                mode="drama"
+                if creation_mode in ("idea", "hotspot_follow") and mode == "drama"
+                else "standard",
+                story=story
+                if creation_mode in ("idea", "hotspot_follow") and mode == "drama"
+                else None,
                 duration_s=duration_s or (source_duration if source_duration else 15),
             ).model_dump()
             if mode == "drama" or duration_s or source_duration
@@ -821,7 +871,7 @@ class VideoService:
                 self._db.commit()
                 store.delete_project_dir(project_id)
                 raise
-        elif creation_mode == "idea" and start_run:
+        elif creation_mode in ("idea", "hotspot_follow") and start_run:
             self._start_script_run(project)
         logger.info(
             "video project created: id=%s owner=%s mode=%s title=%r characters=%s",
@@ -846,13 +896,19 @@ class VideoService:
             project.platform = str(fields["platform"])
         if fields.get("idea") is not None:
             clean_idea = str(fields["idea"]).strip()
-            if not clean_idea and project.creation_mode == "idea":
+            if not clean_idea and project.creation_mode in ("idea", "hotspot_follow"):
                 raise ValueError("想法不能为空")
             project.idea = clean_idea
         if fields.get("requirement") is not None:
             clean_requirement = str(fields["requirement"]).strip()[:512] or None
             if project.creation_mode == "template_remake" and not clean_requirement:
                 raise ValueError("直接重制要求不能为空")
+            if (
+                project.creation_mode == "hotspot_follow"
+                and clean_requirement != project.requirement
+            ):
+                # 新补充要求必须重新参与视觉分析，不能继续沿用上一条热点的解读。
+                project.template_analysis = None
             project.requirement = clean_requirement
         if fields.get("brief") is not None:
             brief = VideoBrief(**fields["brief"]).model_dump()
@@ -880,8 +936,8 @@ class VideoService:
                     raise ValueError("原片换脸项目不能更换目标人物，请新建项目")
             # 空列表也是显式语义（清空角色组），所以认 None 而不是 falsy。
             normalized_ids = self._normalize_character_ids(fields["character_ids"])
-            if project.creation_mode == "template_remake" and not normalized_ids:
-                raise ValueError("直接重制至少需要一个目标人物")
+            if project.creation_mode in ("hotspot_follow", "template_remake") and not normalized_ids:
+                raise ValueError("热点跟拍与直接重制至少需要一个目标人物")
             project.character_ids = normalized_ids
         project.brief = normalize_brief(project.brief, project.character_ids)
         if project.creation_mode == "template_remake":
@@ -993,7 +1049,15 @@ class VideoService:
         if project.creation_mode in ("template_remake", "face_swap"):
             raise ValueError("直接重制与原片换脸不使用脚本；请在结果面板修改要求并重渲")
         if requirement is not None:
-            project.requirement = requirement.strip()[:512] or None
+            clean_requirement = requirement.strip()[:512] or None
+            if (
+                project.creation_mode == "hotspot_follow"
+                and clean_requirement != project.requirement
+            ):
+                project.template_analysis = None
+            project.requirement = clean_requirement
+        if project.creation_mode == "hotspot_follow" and not project.template_analysis:
+            self.require_vision_chat_config()
         if running_subjects(self._db, self._owner_id, SUBJECT_VIDEO_PROJECT, [project.id]):
             raise ValueError("该项目正在生成脚本，请勿重复触发")
         if duration_s:
@@ -1036,6 +1100,27 @@ class VideoService:
             + "\n\n"
         )
 
+    async def _prepare_hotspot_analysis(
+        self, project: VideoProject, run: WorkflowRun
+    ) -> WorkflowRun:
+        """先缓存热点结构分析，再把它快照进本次脚本运行的输入。"""
+        if not str(project.template_analysis or "").strip():
+            config = self.require_vision_chat_config()
+            template = self._template_asset(project.template_material_id)
+            project.template_analysis = await analyze_hotspot(
+                config,
+                settings.upload_media_path / str(template.rel_path),
+                project.requirement or "",
+            )
+            self._db.commit()
+            self._db.refresh(project)
+        inputs = dict(run.inputs or {})
+        inputs["template_note"] = _hotspot_note(project)
+        run.inputs = inputs
+        self._db.commit()
+        self._db.refresh(run)
+        return run
+
     async def run_script(
         self, project_id: int, expected_mode: Optional[str] = None
     ) -> None:
@@ -1059,7 +1144,14 @@ class VideoService:
             self._owner_id,
             project.title,
         )
+        if run.status == RUN_PENDING:
+            # 热点抽帧发生在首个工作流步骤之前，也计入这次运行的真实开始时间。
+            run.status = RUN_RUNNING
+            run.started_at = db_now()
+            self._db.commit()
         try:
+            if project.creation_mode == "hotspot_follow":
+                run = await self._prepare_hotspot_analysis(project, run)
             step = await finish_builtin_step(
                 self._db, self._owner_id, run.id, step_key=STEP_SCRIPT
             )
@@ -2300,6 +2392,11 @@ class VideoService:
             template_material_id=project.template_material_id,
             template_url=template_url,
             template_name=template_name,
+            hotspot_analysis=(
+                str(project.template_analysis or "")
+                if project.creation_mode == "hotspot_follow"
+                else ""
+            ),
             face_swap=face_info,
             drama_checkup=self._drama_checkup(project, rows, brief),
             shots=[

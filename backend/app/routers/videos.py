@@ -156,10 +156,12 @@ def create_project(
     payload: VideoProjectCreate,
     service: VideoService = Depends(get_service),
 ) -> APIResponse[VideoProjectItem]:
-    """新建短视频：想法项目生成脚本，模板项目直接入队视频重制，换脸项目先试换。"""
-    if payload.creation_mode == "idea":
-        service.require_chat_config()
+    """新建短视频：想法/热点生成可编辑分镜，模板直接重制，换脸先试换。"""
     try:
+        if payload.creation_mode in ("idea", "hotspot_follow"):
+            service.require_chat_config()
+        if payload.creation_mode == "hotspot_follow":
+            service.require_vision_chat_config()
         project = service.create_project(
             title=payload.title,
             platform=payload.platform,
@@ -174,19 +176,20 @@ def create_project(
             story=payload.story.model_dump() if payload.story else None,
             template_material_id=payload.template_material_id,
             face_swap=payload.face_swap.model_dump() if payload.face_swap else None,
-            start_run=payload.creation_mode in ("idea", "template_remake"),
+            start_run=payload.creation_mode in ("idea", "hotspot_follow", "template_remake"),
         )
     except ValueError as exc:
         # MediaJobError 也在这一档：它是 ValueError 的子类，媒体门槛的拒绝与
         # 参数校验的拒绝在界面上是同一种东西。
         return APIResponse(code=-1, message=str(exc))
 
-    if project.creation_mode == "idea":
+    if project.creation_mode in ("idea", "hotspot_follow"):
         background.add_task(
             _script_task, service.owner_id, project.id, (project.brief or {}).get("mode")
         )
     messages = {
         "idea": "已开始生成脚本",
+        "hotspot_follow": "已开始拆解热点并生成原创分镜",
         "template_remake": "已开始直接重制",
         "face_swap": "已开始生成 3 秒试换",
     }

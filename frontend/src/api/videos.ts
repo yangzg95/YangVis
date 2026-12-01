@@ -16,7 +16,7 @@ import type { RunStatus, RunStepStatus } from './workflows'
 export type VideoPlatform = 'douyin' | 'kuaishou' | 'other'
 /** 首帧流是默认档；``first_last_frame`` 还没开（尾帧要另起一条产物链路），界面上禁用。 */
 export type VideoGenMode = 't2v' | 'first_frame' | 'first_last_frame' | 'reference'
-export type VideoCreationMode = 'idea' | 'template_remake' | 'face_swap'
+export type VideoCreationMode = 'idea' | 'hotspot_follow' | 'template_remake' | 'face_swap'
 export type VideoRatio = 'adaptive' | '21:9' | '16:9' | '4:3' | '1:1' | '3:4' | '9:16'
 export type VideoResolution = '480p' | '720p' | '1080p'
 export type VideoImageSize = '1K' | '2K' | '4K'
@@ -317,6 +317,8 @@ export interface VideoProjectDetail extends VideoProjectItem {
   template_material_id: number | null
   template_url: string
   template_name: string
+  /** 热点跟拍的抽帧结构分析；其他模式为空。 */
+  hotspot_analysis: string
   face_swap: VideoFaceSwapInfo | null
   shots: VideoShot[]
   /** 最近一次脚本生成的现场；运行记录被留存清理删掉后为 null。 */

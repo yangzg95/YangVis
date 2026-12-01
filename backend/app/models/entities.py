@@ -1272,10 +1272,11 @@ class VideoProject(Base):
     # 档案在脚本生成时拼进提示词，形象图在渲染时并进每镜的参考图请求。旧库补列前读到
     # NULL，服务层一律按空角色组处理。
     character_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    # idea | template_remake | face_swap；存量项目补列后一律按 idea 处理。
+    # idea | hotspot_follow | template_remake | face_swap；存量项目补列后一律按 idea 处理。
     creation_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="idea")
+    # 模板重制的参考视频，或热点跟拍仅用于抽帧分析的源视频。
     template_material_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    # 旧版模板抽帧分析缓存；直接重制不再读写，保留列兼容存量数据库。
+    # 热点跟拍的抽帧结构分析文本缓存；直接模板重制不使用。
     template_analysis: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
     face_swap: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 

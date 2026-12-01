@@ -39,7 +39,11 @@ def plan_template_segments(total_s: int, segment_limit_s: int) -> List[Dict[str,
 def cut_template_segment(
     project_id: int, source: Path, *, start_s: int, duration_s: int
 ) -> str:
-    """重编码出一条边界准确的 MP4，再移入该项目自己的媒体目录。"""
+    """重编码出一条无声且边界准确的 MP4，再移入该项目自己的媒体目录。
+
+    模板只提供画面、风格与节奏参考，原片音轨不交给方舟，避免配乐触发输入视频版权审核。
+    是否生成新音画仍由视频作业的 ``generate_audio`` 参数决定。
+    """
     with tempfile.TemporaryDirectory(prefix="yangvis-remake-") as directory:
         output = Path(directory) / "segment.mp4"
         try:
@@ -59,8 +63,7 @@ def cut_template_segment(
                     str(duration_s),
                     "-map",
                     "0:v:0",
-                    "-map",
-                    "0:a?",
+                    "-an",
                     "-c:v",
                     "libx264",
                     "-preset",
@@ -69,10 +72,6 @@ def cut_template_segment(
                     "23",
                     "-pix_fmt",
                     "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "128k",
                     "-movflags",
                     "+faststart",
                     str(output),

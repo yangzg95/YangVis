@@ -234,21 +234,25 @@ def running_subjects(
 
 
 def fail_run(db: Session, owner_id: int, run_id: int, message: str) -> None:
-    """把「每一步都跑通了、产物却没法用」的运行降级为失败。
+    """把引擎之外的预处理/后处理失败同步到运行事实源。
 
-    业务侧的后处理（清洗页面结构、校验报告非空）在引擎之外：那时运行本身是
-    ``succeeded`` 的，模型的现场要留着，但这次任务确实没成——状态得跟着改，
-    否则界面上会出现一份什么都没有的「已完成」。
+    后处理通常发生在 ``succeeded`` 之后；热点抽帧这类预处理则可能在任何步骤启动前
+    失败，此时运行仍是 ``pending`` 或 ``running``，同样必须收尾，不能永远显示生成中。
     """
     run = db.scalar(
         select(WorkflowRun).where(
             WorkflowRun.owner_id == owner_id, WorkflowRun.id == run_id
         )
     )
-    if run is None or run.status != RUN_SUCCEEDED:
+    if run is None or run.status not in (RUN_PENDING, RUN_RUNNING, RUN_SUCCEEDED):
         return
     run.status = RUN_FAILED
     run.error_msg = message
+    run.finished_at = db_now()
+    if run.started_at is not None:
+        run.elapsed_ms = max(
+            0, int((run.finished_at - run.started_at).total_seconds() * 1000)
+        )
     db.commit()
     logger.info("run %s marked failed by its caller: %s", run_id, message)
     notify_workflow_finished(

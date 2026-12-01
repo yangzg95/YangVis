@@ -315,7 +315,7 @@ BUILTIN_WORKFLOWS: tuple[BuiltinWorkflow, ...] = (
             BuiltinInput("characters_note", "角色段落", required=False),
             BuiltinInput("requirement_note", "补充要求段落", required=False),
             BuiltinInput("brief_note", "已确认的创作卡段落", required=False),
-            BuiltinInput("template_note", "模板重制约束", required=False),
+            BuiltinInput("template_note", "热点结构参考", required=False),
             BuiltinInput("max_shots", "镜头数上限"),
         ),
         steps=(

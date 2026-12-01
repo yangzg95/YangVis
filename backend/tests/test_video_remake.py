@@ -65,7 +65,9 @@ def test_cut_template_segment_reencodes_exact_window(tmp_path, monkeypatch):
     assert command[command.index("-t") + 1] == "15"
     assert command[command.index("-i") + 1] == str(source)
     assert command[command.index("-c:v") + 1] == "libx264"
-    assert command[command.index("-c:a") + 1] == "aac"
+    assert "-an" in command
+    assert "0:a?" not in command
+    assert "-c:a" not in command
 
 
 def test_cut_template_segment_reports_ffmpeg_failure(tmp_path, monkeypatch):

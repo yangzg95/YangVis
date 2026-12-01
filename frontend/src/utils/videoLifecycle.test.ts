@@ -49,6 +49,25 @@ describe('videoLifecycleStage', () => {
     ).toMatchObject({ state: 'attention', hint: '模型超时', attention: 1 })
   })
 
+  it('热点跟拍沿用脚本与首帧进度，不误判为无需首帧', () => {
+    const item = project({
+      creation_mode: 'hotspot_follow',
+      status: 'analyzing',
+      frames: progress({ total: 3, active: 1 }),
+    })
+
+    expect(videoLifecycleStage(item, 'script')).toMatchObject({
+      state: 'active',
+      text: '生成中',
+    })
+    expect(videoLifecycleStage(item, 'frames')).toMatchObject({
+      state: 'active',
+      text: '渲染中',
+      detail: '0/3 完成',
+    })
+    expect(hasActiveVideoWork(item)).toBe(true)
+  })
+
   it('直接重制不展示脚本与首帧阶段，但保留视频进度', () => {
     const item = project({
       creation_mode: 'template_remake',

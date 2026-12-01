@@ -104,7 +104,9 @@ export function videoLifecycleStage(
     return scriptStage(item)
   }
   if (stage === 'frames') {
-    if (item.creation_mode !== 'idea') return view('empty', '无需首帧')
+    if (['template_remake', 'face_swap'].includes(item.creation_mode)) {
+      return view('empty', '无需首帧')
+    }
     return mediaStage(item.frames)
   }
   if (stage === 'clips') return mediaStage(item.clips)
