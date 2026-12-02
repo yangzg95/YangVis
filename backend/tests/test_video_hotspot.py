@@ -27,12 +27,21 @@ def test_extract_hotspot_frames_samples_whole_video(tmp_path, monkeypatch):
 
     frames = hotspot.extract_hotspot_frames(source)
 
-    assert frames == [f"frame-{index}".encode() for index in range(1, 5)]
+    assert [frame.image for frame in frames] == [
+        f"frame-{index}".encode() for index in range(1, 9)
+    ]
+    assert [frame.timestamp_s for frame in frames] == [
+        0.75,
+        2.25,
+        3.75,
+        5.25,
+        6.75,
+        8.25,
+        9.75,
+        11.25,
+    ]
     assert [float(command[command.index("-ss") + 1]) for command in commands] == [
-        1.5,
-        4.5,
-        7.5,
-        10.5,
+        frame.timestamp_s for frame in frames
     ]
     assert all(command[command.index("-i") + 1] == str(source) for command in commands)
     for command in commands:
@@ -81,7 +90,14 @@ def test_analyze_hotspot_sends_only_frames_as_data_urls(monkeypatch, tmp_path):
         assert kwargs == {"temperature": None, "timeout": 120}
         return Model()
 
-    monkeypatch.setattr(hotspot, "extract_hotspot_frames", lambda path: [b"jpeg-1", b"jpeg-2"])
+    monkeypatch.setattr(
+        hotspot,
+        "extract_hotspot_frames",
+        lambda path: [
+            hotspot.HotspotFrame(timestamp_s=1.25, image=b"jpeg-1"),
+            hotspot.HotspotFrame(timestamp_s=4.5, image=b"jpeg-2"),
+        ],
+    )
     monkeypatch.setattr(hotspot, "build_chat_model", build)
 
     analysis = asyncio.run(
@@ -95,10 +111,12 @@ def test_analyze_hotspot_sends_only_frames_as_data_urls(monkeypatch, tmp_path):
     human = calls[0][1]
     assert isinstance(human, HumanMessage)
     assert "换成办公室" in human.content[0]["text"]
-    assert human.content[1]["image_url"]["url"] == (
+    assert human.content[1] == {"type": "text", "text": "第 1 帧｜原片时间 00:01.250"}
+    assert human.content[2]["image_url"]["url"] == (
         "data:image/jpeg;base64," + base64.b64encode(b"jpeg-1").decode("ascii")
     )
-    assert len(human.content) == 3
+    assert human.content[3] == {"type": "text", "text": "第 2 帧｜原片时间 00:04.500"}
+    assert len(human.content) == 5
     assert all(item["type"] != "video_url" for item in human.content)
 
 
@@ -120,7 +138,11 @@ def test_analyze_hotspot_rejects_empty_response(monkeypatch, tmp_path):
         async def ainvoke(self, messages):
             return SimpleNamespace(content="  ")
 
-    monkeypatch.setattr(hotspot, "extract_hotspot_frames", lambda path: [b"jpeg"])
+    monkeypatch.setattr(
+        hotspot,
+        "extract_hotspot_frames",
+        lambda path: [hotspot.HotspotFrame(timestamp_s=1.0, image=b"jpeg")],
+    )
     monkeypatch.setattr(hotspot, "build_chat_model", lambda *args, **kwargs: Model())
     with pytest.raises(ValueError, match="没有返回热点结构分析"):
         asyncio.run(hotspot.analyze_hotspot(config, tmp_path / "video.mp4", ""))
@@ -133,7 +155,11 @@ def test_analyze_hotspot_truncates_cached_analysis(monkeypatch, tmp_path):
         async def ainvoke(self, messages):
             return SimpleNamespace(content="长" * (hotspot.MAX_ANALYSIS_CHARS + 10))
 
-    monkeypatch.setattr(hotspot, "extract_hotspot_frames", lambda path: [b"jpeg"])
+    monkeypatch.setattr(
+        hotspot,
+        "extract_hotspot_frames",
+        lambda path: [hotspot.HotspotFrame(timestamp_s=1.0, image=b"jpeg")],
+    )
     monkeypatch.setattr(hotspot, "build_chat_model", lambda *args, **kwargs: Model())
     analysis = asyncio.run(hotspot.analyze_hotspot(config, tmp_path / "video.mp4", ""))
     assert len(analysis) == hotspot.MAX_ANALYSIS_CHARS

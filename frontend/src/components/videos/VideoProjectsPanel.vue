@@ -230,7 +230,7 @@
             </a-button>
             <video v-if="selectedTemplate?.url" :src="selectedTemplate.url" class="create-template-video" controls preload="metadata" muted playsinline />
             <div v-if="createModal.creationMode === 'hotspot_follow'" class="hint">
-              源片时长不限：短热点扩写、长热点提炼，最终原创分镜目标为 5-60 秒。只抽取四帧做视觉结构分析，不转写原片音频，不把热点视频交给 Seedance；平台分享链接请先下载后上传。
+              源片时长不限：短热点扩写、长热点提炼，最终原创分镜目标为 5-60 秒。只抽取八张带时间戳的画面做视觉结构分析，不转写原片音频，不把热点视频交给 Seedance；平台分享链接请先下载后上传。
             </div>
             <div v-else class="hint">{{ createModal.creationMode === 'face_swap' ? '原片需由本站提供公网地址，供换脸服务拉取；请确保拥有使用权。' : '直接重制支持 4-60 秒模板；超过模型单段上限会自动均衡分段、顺序合成，不生成剧情文本或可编辑分镜。' }}</div>
           </a-form-item>
@@ -241,13 +241,18 @@
             <div class="hint">{{ createModal.creationMode === 'face_swap' ? '换脸只使用一个目标人物的清晰形象图。' : createModal.creationMode === 'hotspot_follow' ? '这些原创人物会进入策划与分镜；生成时只使用人物参考图，不沿用热点原片人物。' : '所选人物的形象图会与模板视频一起交给视频模型，用于重新演绎目标人物。' }}</div>
           </a-form-item>
         </template>
-        <a-form-item v-if="createModal.creationMode === 'idea'" label="想法" required>
+        <a-form-item
+          v-if="['idea', 'hotspot_follow'].includes(createModal.creationMode)"
+          :label="createModal.creationMode === 'hotspot_follow' ? '热点名称 / 剧情说明（可选）' : '想法'"
+          :required="createModal.creationMode === 'idea'"
+        >
           <a-textarea
             v-model:value="createModal.idea"
             :rows="3"
             :maxlength="4000"
-            placeholder="一句话说清这条片子要讲什么、给谁看。例如：教普通打工人三步做出老板看得懂的季度复盘"
+            :placeholder="createModal.creationMode === 'hotspot_follow' ? '例如：参考华强买瓜的热点结构，保留挑瓜质疑与快速问答，改成原创人物和台词' : '一句话说清这条片子要讲什么、给谁看。例如：教普通打工人三步做出老板看得懂的季度复盘'"
           />
+          <div v-if="createModal.creationMode === 'hotspot_follow'" class="hint">这里会作为策划主题输入；留空则只根据抽帧和跟拍要求创作，不再把随机文件名当剧情。</div>
         </a-form-item>
         <a-form-item v-if="['idea', 'hotspot_follow'].includes(createModal.creationMode)" label="内容模式">
           <a-radio-group v-model:value="createModal.mode" button-style="solid" size="small" @change="onModeChange">
@@ -255,6 +260,17 @@
             <a-radio-button value="drama">剧情对手戏</a-radio-button>
           </a-radio-group>
           <div class="hint">剧情模式会围绕人物目标、冲突、转折与结果生成多轮对白，并在分镜里标出所属节拍。</div>
+        </a-form-item>
+        <a-form-item v-if="createModal.creationMode === 'hotspot_follow'" label="生成粒度">
+          <a-radio-group v-model:value="createModal.hotspotLongTake" button-style="solid" size="small">
+            <a-radio-button :value="true">长段多镜（推荐）</a-radio-button>
+            <a-radio-button :value="false">逐镜精修</a-radio-button>
+          </a-radio-group>
+          <div class="hint">
+            {{ createModal.hotspotLongTake
+              ? '30秒以内一段，31-60秒最多两段；模型在段内自动切镜，默认开启原生音画。'
+              : '保留4-15秒逐镜编辑，适合精确重做单个镜头；默认开启原生音画。' }}
+          </div>
         </a-form-item>
         <a-form-item v-if="createModal.creationMode === 'idea'" label="成片目标时长（可选）">
           <a-input-number
@@ -508,6 +524,7 @@ const createModal = reactive<{
   submitting: boolean
   creationMode: VideoCreationMode
   templateMaterialId: number | null
+  hotspotLongTake: boolean
   faceStrength: number
   consentConfirmed: boolean
   idea: string
@@ -523,6 +540,7 @@ const createModal = reactive<{
   submitting: false,
   creationMode: 'idea',
   templateMaterialId: null,
+  hotspotLongTake: true,
   faceStrength: 0.8,
   consentConfirmed: false,
   idea: '',
@@ -652,6 +670,7 @@ function openCreate() {
   createModal.submitting = false
   createModal.creationMode = 'idea'
   createModal.templateMaterialId = null
+  createModal.hotspotLongTake = true
   createModal.faceStrength = 0.8
   createModal.consentConfirmed = false
   createModal.idea = ''
@@ -821,7 +840,7 @@ async function onCreate() {
   try {
     const created = await videosApi.create({
       creation_mode: createModal.creationMode,
-      idea: isIdea ? createModal.idea.trim() : '',
+      idea: isStory ? createModal.idea.trim() : '',
       title: createModal.title.trim() || undefined,
       platform: createModal.platform,
       ...(!isIdea
@@ -839,6 +858,16 @@ async function onCreate() {
             character_ids: createModal.characterIds,
             requirement: createModal.creationMode === 'template_remake' ? createModal.requirement.trim() : undefined,
           }),
+      ...(isHotspot
+        ? {
+            params: {
+              hotspot_long_take: createModal.hotspotLongTake,
+              generate_audio: true,
+              tts_enabled: false,
+              chain_clips: false,
+            },
+          }
+        : {}),
       ...(isFaceSwap
         ? {
             face_swap: {

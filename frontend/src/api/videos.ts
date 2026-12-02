@@ -108,6 +108,10 @@ export interface VideoParams {
   chain_clips: boolean
   /** 直接重制的内部切段缓存：序号到项目媒体路径；普通项目为空。 */
   template_segments?: Record<string, string>
+  /** 热点长段多镜：单个生成段可到30秒，内部由模型组织多个镜头。 */
+  hotspot_long_take?: boolean
+  /** 热点分析协议版本，用于让旧缓存失效。 */
+  hotspot_analysis_version?: number
 }
 
 /** 发布用的一包：标题候选、话题标签、封面描述。 */
@@ -338,7 +342,7 @@ export interface VideoProjectCreate {
   duration_s?: number
   requirement?: string
   style?: VideoStyle
-  params?: VideoParams
+  params?: Partial<VideoParams>
   /** 出场角色：建档时就选好，脚本生成会带上角色档案，渲染会注入形象图。 */
   character_ids?: string[]
   mode?: VideoMode

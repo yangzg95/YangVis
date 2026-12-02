@@ -3097,6 +3097,10 @@ class VideoParams(BaseModel):
     template_segments: Dict[str, str] = Field(default_factory=dict)
     # 旧缓存可能带原片音轨；只有重切后的整份索引才能标记为无声参考片段。
     template_segments_no_audio: bool = False
+    # 热点抽帧/分析协议版本；旧版缓存在下次生成时自动失效。
+    hotspot_analysis_version: int = 0
+    # 热点长段多镜：一个生成段内部包含多个剪辑镜头，时长可到 Seedance 2.5 的 30 秒。
+    hotspot_long_take: bool = False
 
 
 class VideoStyle(BaseModel):

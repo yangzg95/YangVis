@@ -2880,12 +2880,88 @@ def test_hotspot_creation_requires_vision_and_creates_no_media_job(db, monkeypat
     run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
     assert project.creation_mode == "hotspot_follow"
     assert project.template_material_id == template.id
-    assert project.idea == "热点跟拍：热点.mp4"
+    assert "源视频文件名只用于标识" in project.idea
+    assert template.name not in project.idea
+    assert project.title == "热点跟拍｜原创短片"
     assert project.brief["duration_s"] == 12
     assert run is not None and run.status == RUN_PENDING
     assert _service(db).shots_of(project.id) == []
     assert db.scalar(select(func.count(MediaJob.id))) == 0
     assert _service(db).to_item(project).status == SUBJECT_ANALYZING
+
+
+def test_hotspot_long_take_preserves_explicit_30s_duration():
+    raw = [
+        _shot(
+            {
+                "duration_s": 30,
+                "dialogue": "luke：这个瓜怎么挑？",
+                "video_prompt": "0-5秒跟拍入场；5-15秒连续挑瓜；15-25秒双人交锋；25-30秒推近收尾",
+            }
+        )
+    ]
+
+    shots = shots_from_model(raw, max_duration_s=30, fit_dialogue=False)
+    report = checkup_from_model(
+        raw, target_s=30, max_duration_s=30, fit_dialogue=False
+    )
+    assert shots[0]["duration_s"] == 30
+    assert report["total_s"] == 30 and report["adjusted"] == []
+
+
+def test_hotspot_long_take_renders_one_30s_job(db, monkeypatch):
+    character = _character(db, asset_id="asset-20260720211757-qnrdr")
+    project = _hotspot_project(
+        db, _video_material(db), character, monkeypatch, start_run=False
+    )
+    service = _service(db)
+    assert project.params["hotspot_long_take"] is True
+    service.save_shots(
+        project.id,
+        [_shot({"duration_s": 30, "gen_mode": MODE_REFERENCE})],
+    )
+    _video_model(db, model_name=SEEDANCE_25)
+
+    jobs = service.render_clips(project.id, [])
+    assert len(jobs) == 1
+    assert jobs[0].request["params"]["duration"] == 30
+    assert jobs[0].request["params"]["generate_audio"] is True
+
+
+def test_hotspot_long_take_rejects_over_15s_on_other_models(db, monkeypatch):
+    project = _hotspot_project(
+        db,
+        _video_material(db),
+        _character(db, asset_id="asset-20260720211757-qnrdr"),
+        monkeypatch,
+        start_run=False,
+    )
+    service = _service(db)
+    service.save_shots(
+        project.id,
+        [_shot({"duration_s": 30, "gen_mode": MODE_REFERENCE})],
+    )
+    _video_model(db, model_name="doubao-seedance-2-0-260128")
+
+    with pytest.raises(ValueError, match="长段多镜需要 Seedance 2.5"):
+        service.render_clips(project.id, [])
+    assert db.scalar(select(func.count(MediaJob.id))) == 0
+
+
+def test_hotspot_custom_context_is_the_script_topic(db, monkeypatch):
+    context = "参考华强买瓜的热点结构，保留挑瓜质疑，人物和台词全部原创"
+    project = _hotspot_project(
+        db,
+        _video_material(db),
+        _character(db),
+        monkeypatch,
+        start_run=True,
+        idea=context,
+    )
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+
+    assert project.idea == context
+    assert run.inputs["idea"] == context
 
 
 @pytest.mark.parametrize(
@@ -2993,6 +3069,20 @@ def test_hotspot_start_script_invalidates_changed_requirement(db, monkeypatch):
     assert project.template_analysis is None
     run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
     assert run is not None
+
+
+def test_hotspot_legacy_analysis_cache_is_refreshed(db, monkeypatch):
+    project = _hotspot_project(
+        db, _video_material(db), _character(db), monkeypatch, start_run=False
+    )
+    project.template_analysis = "旧四帧分析"
+    db.commit()
+
+    _service(db).start_script(project.id)
+    db.refresh(project)
+    run = db.scalar(select(WorkflowRun).where(WorkflowRun.subject_ref == str(project.id)))
+    assert project.template_analysis is None
+    assert run.inputs["template_note"] == ""
 
 
 def test_hotspot_http_create_queues_script_task(client, db, monkeypatch):

@@ -49,7 +49,9 @@ def spoken_char_count(text: str) -> int:
     return len(_NON_SPEECH_RE.sub("", strip_speaker_labels(text)))
 
 
-def fit_duration_s(dialogue: str, duration_s: int) -> int:
+def fit_duration_s(
+    dialogue: str, duration_s: int, max_duration_s: int = SHOT_MAX_S
+) -> int:
     """按台词把镜头时长双向收口到口播节奏，落进 4-15 秒的硬区间。
 
     分镜师给的字数与秒数经常对不上（它不会数自己的字），两个方向都在这里修掉：
@@ -70,16 +72,16 @@ def fit_duration_s(dialogue: str, duration_s: int) -> int:
     target_s = math.ceil(natural_s * DIALOGUE_SLOT_HEADROOM)
     # 先保底能念完（抬），再向口播时长收口（压），最后夹进生成端硬区间。
     fitted = min(max(int(duration_s), minimum_s), target_s)
-    return max(SHOT_MIN_S, min(SHOT_MAX_S, fitted))
+    return max(SHOT_MIN_S, min(max_duration_s, fitted))
 
 
-def clamp_shot_duration(seconds: Any) -> int:
+def clamp_shot_duration(seconds: Any, max_duration_s: int = SHOT_MAX_S) -> int:
     """落库的最终时长区间：与 ``VideoService.save_shots`` 同一把尺子。
 
     体检报告要按落库后的值说话，不能只算 ``fit_duration_s``——模型给一镜 20 秒
     且没有台词时，台词换算不抬时长，但落库仍会被夹到 15。
     """
-    return max(SHOT_MIN_S, min(SHOT_MAX_S, int(seconds)))
+    return max(SHOT_MIN_S, min(max_duration_s, int(seconds)))
 
 
 def text_of(value: Any, limit: int) -> str:
@@ -128,7 +130,9 @@ def _raw_shot_items(raw: Any) -> List[Any]:
     return list(raw[:MAX_SHOTS_FROM_MODEL])
 
 
-def _shot_from_item(item: Any) -> Optional[Dict[str, Any]]:
+def _shot_from_item(
+    item: Any, *, max_duration_s: int = SHOT_MAX_S, fit_dialogue: bool = True
+) -> Optional[Dict[str, Any]]:
     """一行原始镜头 → 落库字典；不是对象或没有首帧提示词就返回 ``None``。
 
     一镜只有画面没有提示词，等于这一镜无法渲染；这种行留着就是列表里一个永远
@@ -140,8 +144,14 @@ def _shot_from_item(item: Any) -> Optional[Dict[str, Any]]:
     if not image_prompt:
         return None
     dialogue = text_of(item.get("dialogue"), 512)
+    raw_duration = _duration_of(item.get("duration_s"))
+    duration = (
+        fit_duration_s(dialogue, raw_duration, max_duration_s)
+        if fit_dialogue
+        else clamp_shot_duration(raw_duration, max_duration_s)
+    )
     return {
-        "duration_s": fit_duration_s(dialogue, _duration_of(item.get("duration_s"))),
+        "duration_s": duration,
         "scene": text_of(item.get("scene"), 512),
         # 场景标识：链式衔接靠它判断相邻两镜是不是同一个场景。
         "scene_key": normalize_scene_key(item.get("scene_key")),
@@ -156,17 +166,27 @@ def _shot_from_item(item: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def shots_from_model(raw: Any) -> List[Dict[str, Any]]:
+def shots_from_model(
+    raw: Any, *, max_duration_s: int = SHOT_MAX_S, fit_dialogue: bool = True
+) -> List[Dict[str, Any]]:
     """把 ``shots`` 数组变成 :class:`VideoShotIn` 收得下的字典列表。"""
     shots: List[Dict[str, Any]] = []
     for item in _raw_shot_items(raw):
-        shot = _shot_from_item(item)
+        shot = _shot_from_item(
+            item, max_duration_s=max_duration_s, fit_dialogue=fit_dialogue
+        )
         if shot is not None:
             shots.append(shot)
     return shots
 
 
-def checkup_from_model(raw_script: Any, target_s: Optional[int]) -> Dict[str, Any]:
+def checkup_from_model(
+    raw_script: Any,
+    target_s: Optional[int],
+    *,
+    max_duration_s: int = SHOT_MAX_S,
+    fit_dialogue: bool = True,
+) -> Dict[str, Any]:
     """从分镜步的**原始产物**推一份落库体检（纯函数，读侧按运行快照现算，不另存）。
 
     报告三件清洗层替模型做的决定：分镜合计与创作卡总时长差多少、哪些镜的时长被
@@ -188,8 +208,13 @@ def checkup_from_model(raw_script: Any, target_s: Optional[int]) -> Dict[str, An
         order += 1
         dialogue = text_of(item.get("dialogue"), 512)
         raw_seconds = _duration_of(item.get("duration_s"))
-        # 与落库路径同一套换算：先按台词抬时长，再夹进 4-15 的硬区间。
-        landed = clamp_shot_duration(fit_duration_s(dialogue, raw_seconds))
+        # 与落库路径同一套换算；热点长段保留显式时长，不按短对白压缩。
+        fitted = (
+            fit_duration_s(dialogue, raw_seconds, max_duration_s)
+            if fit_dialogue
+            else raw_seconds
+        )
+        landed = clamp_shot_duration(fitted, max_duration_s)
         total_s += landed
         if landed != raw_seconds:
             adjusted.append({"idx": order, "raw_s": raw_seconds, "duration_s": landed})

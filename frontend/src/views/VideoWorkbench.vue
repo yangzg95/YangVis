@@ -209,19 +209,22 @@
       </aside>
 
       <section class="wb-editor">
-        <a-alert
-          v-if="isHotspot"
-          type="info"
-          show-icon
-          class="hotspot-note"
-          :message="`热点跟拍 · ${latestDetail?.template_name || '源视频'}`"
-        >
-          <template #description>
-            <div>原片只用于四帧结构分析，不进入 Seedance；以下文字仅供原创策划参考。</div>
+        <details v-if="isHotspot" class="hotspot-details">
+          <summary>
+            <span class="hotspot-summary-title">热点结构拆解</span>
+            <span class="hotspot-summary-status">
+              {{ latestDetail?.hotspot_analysis
+                ? (generating ? '拆解完成 · 分镜生成中' : '拆解完成')
+                : (generating ? '正在视觉拆解' : '待拆解') }}
+            </span>
+          </summary>
+          <div class="hotspot-details-body">
+            <div>热点源视频仅用于抽帧分析，不作为 Seedance 输入；拆解结果供原创策划参考。</div>
+            <div v-if="latestDetail?.hotspot_analysis && generating">热点拆解已完成，正在生成可编辑的原创分镜…</div>
             <pre v-if="latestDetail?.hotspot_analysis" class="hotspot-analysis">{{ latestDetail.hotspot_analysis }}</pre>
-            <div v-else>{{ generating ? '正在抽帧拆解热点，随后生成原创分镜…' : '还没有结构分析；重新生成脚本时会先完成热点拆解。' }}</div>
-          </template>
-        </a-alert>
+            <div v-else>{{ generating ? '正在抽帧并进行视觉拆解，完成后生成可编辑的原创分镜…' : '还没有结构分析；重新生成脚本时会先完成热点拆解。' }}</div>
+          </div>
+        </details>
         <a-tabs v-model:activeKey="editorTab" size="small" class="wb-tabs">
           <a-tab-pane key="shot" tab="这一镜">
             <a-form v-if="current" layout="vertical" class="pane-form">
@@ -245,14 +248,14 @@
                       <a-input-number
                         v-model:value="current.duration_s"
                         :min="SHOT_MIN_S"
-                        :max="SHOT_MAX_S"
+                        :max="shotMaxS"
                         :step="1"
                         style="width: 100%"
                         @change="markShotDirty"
                       />
                       <div class="hint">
-                        {{ SHOT_MIN_S }}-{{ SHOT_MAX_S }} 秒（按最低一档模型的渲染窗口定的）；
-                        超出会被服务端夹回这个区间。
+                        {{ SHOT_MIN_S }}-{{ shotMaxS }} 秒；
+                        {{ shotMaxS > SHOT_MAX_S ? '热点长段由模型在段内组织多个剪辑镜头，需要 Seedance 2.5。' : '普通逐镜模式按最低一档模型的渲染窗口限制。' }}
                       </div>
                     </a-form-item>
                   </a-col>
@@ -1574,6 +1577,7 @@ const MAX_SHOTS = 12
 const PROMPT_MAX = 480
 const SHOT_MIN_S = 4
 const SHOT_MAX_S = 15
+const shotMaxS = computed(() => params.hotspot_long_take ? 30 : SHOT_MAX_S)
 const MAX_REFS_PER_SHOT = 4
 const MAX_SEGMENTS = 8
 
@@ -3506,14 +3510,59 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
 </script>
 
 <style scoped>
-.hotspot-note {
-  margin-bottom: 10px;
+.hotspot-details {
+  margin-bottom: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: var(--fs-xs);
+}
+
+.hotspot-details summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 6px 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.hotspot-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.hotspot-details summary::before {
+  content: '▸';
+  color: var(--text-3);
+}
+
+.hotspot-details[open] summary::before {
+  content: '▾';
+}
+
+.hotspot-summary-title {
+  font-weight: 600;
+}
+
+.hotspot-summary-status {
+  margin-left: auto;
+  color: var(--text-3);
+}
+
+.hotspot-details-body {
+  padding: 0 12px 10px;
+  color: var(--text-3);
+  line-height: 1.6;
 }
 
 .hotspot-analysis {
-  max-height: 260px;
+  max-height: 240px;
   margin: 8px 0 0;
+  padding: 8px;
   overflow: auto;
+  border-radius: 6px;
+  background: var(--surface);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font: inherit;

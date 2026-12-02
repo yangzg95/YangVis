@@ -109,7 +109,7 @@ from app.services.videos.normalize import (
     shots_from_model,
     text_of,
 )
-from app.services.videos.hotspot import analyze_hotspot
+from app.services.videos.hotspot import ANALYSIS_VERSION, analyze_hotspot
 from app.services.videos.probe import probe_video_duration
 from app.services.videos.remake import cut_template_segment, plan_template_segments
 from app.services.workflows.builtin import finish_builtin_step, start_builtin
@@ -257,18 +257,35 @@ def _style_note(style: Dict[str, Any]) -> str:
     return f"全片风格（每一镜的提示词都要贴住它）：{'；'.join(parts)}\n\n" if parts else ""
 
 
+def _hotspot_analysis_current(project: VideoProject) -> bool:
+    return project.creation_mode == "hotspot_follow" and bool(
+        str(project.template_analysis or "").strip()
+    ) and int(
+        (project.params or {}).get("hotspot_analysis_version") or 0
+    ) == ANALYSIS_VERSION
+
+
 def _hotspot_note(project: VideoProject) -> str:
-    if project.creation_mode != "hotspot_follow":
+    if not _hotspot_analysis_current(project):
         return ""
     analysis = str(project.template_analysis or "").strip()
-    if not analysis:
-        return ""
+    long_take = bool((project.params or {}).get("hotspot_long_take"))
+    long_note = (
+        "热点长段多镜模式（覆盖通用逐镜规则）：shots 数组是生成任务列表，不是剪辑镜头列表。"
+        "成片不超过30秒时只输出1条shot；31-60秒最多输出2条、时长均衡，绝不能拆成十几个任务。"
+        "每条shot的duration_s允许4-30秒，保持你设定的时间，不要按短对白压缩。"
+        "在该shot的video_prompt内用0-...秒时间轴写3-6个内部镜头，写清每次切镜、连续主体动作、"
+        "明确可见的镜头位移和每段台词；动作贯穿全段，除结尾0.3秒外禁止静止、定格或照片式画面。"
+        "image_prompt仍填写整段起始画面，供后备首帧使用。\n\n"
+        if long_take
+        else ""
+    )
     return (
         "热点跟拍模式：以下结论来自热点视频的本地抽帧视觉理解，不是原视频引用。"
         "只借鉴题材机制、冲突、节奏与镜头组织，按本项目角色和用户要求重新创作。"
         "不得识别或复刻真实人物、具体作品角色、品牌、原台词、音乐、字幕和标志性画面；"
         "不要把源视频写进任何镜头素材引用，也不要承诺逐镜或逐帧还原。\n\n"
-        f"热点结构分析（仅作为原创策划参考）：\n{analysis}\n\n"
+        f"{long_note}热点结构分析（仅作为原创策划参考）：\n{analysis}\n\n"
     )
 
 
@@ -438,6 +455,12 @@ class VideoService:
                 "无需出首帧），角色出场的镜头 gen_mode 一律填 reference；没有角色出场的"
                 "纯空镜/字卡镜头按第 8 条规则自行选择。"
             )
+            lines.append(
+                "人物一致性硬约束：参考图/人像素材是脸型、五官、发型和配饰基准，上方档案是"
+                "外形与衣着的唯一文字基准，不得再编一套冲突的短袖、包或配饰。眼镜、帽子、"
+                "首饰等必须在每个出场段原样保留：参考图有眼镜就明确写‘全程佩戴，不得摘下"
+                "或消失’，没有就写‘全程不戴眼镜’；服装和包全程不得更换。"
+            )
         return "\n".join(lines) + "\n\n"
 
     def _cast_voice_map(self, project: VideoProject) -> Dict[str, str]:
@@ -512,6 +535,15 @@ class VideoService:
         渲染时整批被拒，默认值必须保证新镜头落下来就能渲。
         """
         return MODE_REFERENCE if self._cast_fully_assetized(project) else MODE_FIRST_FRAME
+
+    @staticmethod
+    def _hotspot_long_take(project: VideoProject) -> bool:
+        return project.creation_mode == "hotspot_follow" and bool(
+            (project.params or {}).get("hotspot_long_take")
+        )
+
+    def _shot_duration_limit(self, project: VideoProject) -> int:
+        return 30 if self._hotspot_long_take(project) else SHOT_MAX_S
 
     # -- 模型门槛 -------------------------------------------------------------
 
@@ -722,7 +754,10 @@ class VideoService:
             # 热点原片只抽帧分析，不受直接重制的参考视频时长限制；源片很短就扩写，
             # 很长就提炼。这里只约束最终原创分镜的目标时长（VideoBrief 为 5-60 秒）。
             source_duration = max(5, min(source_duration, 60))
-            clean_idea = clean_idea or f"热点跟拍：{template.name}"
+            clean_idea = clean_idea or (
+                "参考热点视频的题材机制、冲突与节奏，用所选人物创作一条原创短片；"
+                "源视频文件名只用于标识，不代表剧情主题"
+            )
         if creation_mode == "template_remake":
             if not normalized_cast:
                 raise ValueError("请选择要出镜或换入的目标人物")
@@ -777,6 +812,14 @@ class VideoService:
         )
         brief = normalize_brief(brief, normalized_cast)
         project_params = VideoParams(**(params or {})).model_dump()
+        if creation_mode == "hotspot_follow":
+            raw_params = params or {}
+            project_params["hotspot_long_take"] = bool(
+                raw_params.get("hotspot_long_take", True)
+            )
+            project_params["generate_audio"] = bool(raw_params.get("generate_audio", True))
+            project_params["tts_enabled"] = False
+            project_params["chain_clips"] = False
         if creation_mode in ("template_remake", "face_swap"):
             project_params.update(tts_enabled=False, chain_clips=False)
         if creation_mode == "face_swap":
@@ -784,7 +827,8 @@ class VideoService:
 
         project = VideoProject(
             owner_id=self._owner_id,
-            title=(title or "").strip()[:128] or clean_idea[:24],
+            title=(title or "").strip()[:128]
+            or ("热点跟拍｜原创短片" if creation_mode == "hotspot_follow" else clean_idea[:24]),
             platform=platform,
             creation_mode=creation_mode,
             template_material_id=template.id if template else None,
@@ -1048,6 +1092,12 @@ class VideoService:
         project = self.get_project(project_id)
         if project.creation_mode in ("template_remake", "face_swap"):
             raise ValueError("直接重制与原片换脸不使用脚本；请在结果面板修改要求并重渲")
+        if (
+            project.creation_mode == "hotspot_follow"
+            and project.template_analysis
+            and not _hotspot_analysis_current(project)
+        ):
+            project.template_analysis = None
         if requirement is not None:
             clean_requirement = requirement.strip()[:512] or None
             if (
@@ -1104,7 +1154,7 @@ class VideoService:
         self, project: VideoProject, run: WorkflowRun
     ) -> WorkflowRun:
         """先缓存热点结构分析，再把它快照进本次脚本运行的输入。"""
-        if not str(project.template_analysis or "").strip():
+        if not _hotspot_analysis_current(project):
             config = self.require_vision_chat_config()
             template = self._template_asset(project.template_material_id)
             project.template_analysis = await analyze_hotspot(
@@ -1112,6 +1162,9 @@ class VideoService:
                 settings.upload_media_path / str(template.rel_path),
                 project.requirement or "",
             )
+            params = dict(project.params or {})
+            params["hotspot_analysis_version"] = ANALYSIS_VERSION
+            project.params = params
             self._db.commit()
             self._db.refresh(project)
         inputs = dict(run.inputs or {})
@@ -1156,7 +1209,12 @@ class VideoService:
                 self._db, self._owner_id, run.id, step_key=STEP_SCRIPT
             )
             script = step.parsed or {}
-            shots = shots_from_model(script.get("shots"))
+            long_take = self._hotspot_long_take(project)
+            shots = shots_from_model(
+                script.get("shots"),
+                max_duration_s=self._shot_duration_limit(project),
+                fit_dialogue=not long_take,
+            )
             if not shots:
                 raise ValueError("模型没有产出任何合法镜头，请重新生成或换个说法")
 
@@ -1288,7 +1346,9 @@ class VideoService:
             if row is None:
                 row = VideoShot(project_id=project.id, owner_id=self._owner_id)
                 self._db.add(row)
-            row.duration_s = clamp_shot_duration(item.get("duration_s") or 5)
+            row.duration_s = clamp_shot_duration(
+                item.get("duration_s") or 5, self._shot_duration_limit(project)
+            )
             row.scene = text_of(item.get("scene"), 512) or None
             row.scene_key = normalize_scene_key(item.get("scene_key"))
             row.camera = text_of(item.get("camera"), 256) or None
@@ -1612,6 +1672,16 @@ class VideoService:
         }
 
         problems: List[str] = []
+        long_over_limit = [
+            row.sort_order
+            for row in picked
+            if row.duration_s > SHOT_MAX_S and not _is_seedance_25(config.model_name)
+        ]
+        if long_over_limit:
+            problems.append(
+                f"第 {_shot_nums(long_over_limit)} 镜超过 15 秒，长段多镜需要 Seedance 2.5；"
+                "请切回 2.5 或把该段改到 15 秒以内"
+            )
         unsupported = [
             row.sort_order
             for row in picked
@@ -2515,7 +2585,12 @@ class VideoService:
                 {str(key): row.name for key, row in cast.items()},
             )["issues"]
         return VideoScriptCheckup(
-            **checkup_from_model(script_row.parsed, target_s),
+            **checkup_from_model(
+                script_row.parsed,
+                target_s,
+                max_duration_s=self._shot_duration_limit(project),
+                fit_dialogue=not self._hotspot_long_take(project),
+            ),
             drama_issues=drama_issues,
         )
 
