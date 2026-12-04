@@ -1327,7 +1327,7 @@
         type="info"
         show-icon
         class="render-alert"
-        :message="`这次发 ${renderTargets.length} 条图片作业，一镜一张`"
+        :message="frameSubmitMessage"
         :description="capacityHint"
       />
       <a-alert
@@ -1339,16 +1339,10 @@
         description="整批里有一个镜头缺提示词就会被服务端拒掉（不是跳过它），先补上或只勾选有提示词的镜头。"
       />
       <div class="toolbar toolbar--between toolbar--snug">
-        <span :class="picked.length ? 'muted' : 'pick-empty'">
-          {{
-            picked.length
-              ? `已选 ${picked.length} / ${shots.length} 镜（默认全选，取消勾选即不渲染）`
-              : '还没选镜头：至少勾选一镜，或点右侧「全选」'
-          }}
-        </span>
+        <span :class="framePickSummary.cls">{{ framePickSummary.text }}</span>
         <a-space :size="8">
-          <a-button size="small" type="text" @click="pickAllShots">全选</a-button>
           <a-button size="small" type="text" @click="pickFramesPending">只选待处理</a-button>
+          <a-button size="small" type="text" @click="pickAllShots">全选</a-button>
           <a-button v-if="picked.length" size="small" type="text" @click="picked = []">
             全不选
           </a-button>
@@ -1361,6 +1355,7 @@
         size="small"
         :pagination="false"
         :row-selection="{ selectedRowKeys: picked, onChange: onPick }"
+        :row-class-name="frameRowClass"
         :scroll="{ y: 320 }"
       >
         <template #bodyCell="{ column, record }">
@@ -1372,7 +1367,7 @@
             <a-tag v-else color="error">缺提示词</a-tag>
           </template>
           <template v-else-if="column.key === 'job'">
-            <span class="muted">{{ jobText(record) }}</span>
+            <a-tag :color="jobColor(record.image_job)">{{ jobText(record) }}</a-tag>
           </template>
         </template>
       </a-table>
@@ -1400,7 +1395,7 @@
         type="info"
         show-icon
         class="render-alert"
-        :message="`这次发 ${renderTargets.length} 条视频作业，一镜一段`"
+        :message="clipSubmitMessage"
         :description="clipCapacityHint"
       />
       <a-alert
@@ -1437,16 +1432,10 @@
         <span class="muted">每个分镜固定参考模板视频；不与「参考上一版」或首帧混用。</span>
       </div>
       <div class="toolbar toolbar--between toolbar--snug">
-        <span :class="picked.length ? 'muted' : 'pick-empty'">
-          {{
-            picked.length
-              ? `已选 ${picked.length} / ${shots.length} 镜（默认全选，取消勾选即不渲染）`
-              : '还没选镜头：至少勾选一镜，或点右侧「全选」'
-          }}
-        </span>
+        <span :class="clipPickSummary.cls">{{ clipPickSummary.text }}</span>
         <a-space :size="8">
-          <a-button size="small" type="text" @click="pickAllShots">全选</a-button>
           <a-button size="small" type="text" @click="pickClipsPending">只选待处理</a-button>
+          <a-button size="small" type="text" @click="pickAllShots">全选</a-button>
           <a-button v-if="picked.length" size="small" type="text" @click="picked = []">
             全不选
           </a-button>
@@ -1459,6 +1448,7 @@
         size="small"
         :pagination="false"
         :row-selection="{ selectedRowKeys: picked, onChange: onPick }"
+        :row-class-name="clipRowClass"
         :scroll="{ y: 320 }"
       >
         <template #bodyCell="{ column, record }">
@@ -1473,7 +1463,7 @@
             <a-tag v-else color="error">{{ clipProblem(record) }}</a-tag>
           </template>
           <template v-else-if="column.key === 'job'">
-            <span class="muted">{{ jobTextOf(record.video_job, 'video') }}</span>
+            <a-tag :color="jobColor(record.video_job)">{{ jobTextOf(record.video_job, 'video') }}</a-tag>
           </template>
         </template>
       </a-table>
@@ -1783,9 +1773,49 @@ const scriptCheckupMessages = computed<string[]>(() => {
   lines.push(...(checkup.drama_issues ?? []).map((issue) => issue.message))
   return lines
 })
-/** 这次要发出去的镜头：只认显式勾选，打开确认屏时默认全选。 */
+/**
+ * 这次要发出去的镜头：只认显式勾选。打开确认屏时默认只勾待渲染镜头
+ * （pickFramesPending / pickClipsPending），已出产物与在途的镜头不默认勾选，
+ * 要重渲由用户手动勾。
+ */
 const renderTargets = computed(() =>
   shots.value.filter((shot) => picked.value.includes(shot.id)),
+)
+/** 首帧是否整批都已出图：确认屏上用它说清「没有默认勾选是因为都渲完了」。 */
+const framesAllDone = computed(
+  () => shots.value.length > 0 && shots.value.every((shot) => Boolean(frameUrlOf(shot))),
+)
+/** 片段是否整批都已出片，口径同上。 */
+const clipsAllDone = computed(
+  () =>
+    shots.value.length > 0 &&
+    shots.value.every((shot) => shot.video_job?.status === 'succeeded'),
+)
+/** 勾选区三态文案：有勾选报数量；没勾但整批完成报完成（成功色）；没勾且有待处理报警示。 */
+function pickSummary(allDone: boolean, doneWord: string) {
+  if (picked.value.length) {
+    return {
+      cls: 'muted',
+      text: `已选 ${picked.value.length} / ${shots.value.length} 镜（默认只勾待渲染镜头，已出${doneWord}和在途的不重复入队；要重渲可手动勾选）`,
+    }
+  }
+  if (allDone) {
+    return { cls: 'pick-done', text: `${shots.value.length} 镜都已渲染完成，勾选镜头即可重新渲染` }
+  }
+  return { cls: 'pick-empty', text: '还没选镜头：至少勾选一镜，或点「只选待处理」' }
+}
+const framePickSummary = computed(() => pickSummary(framesAllDone.value, '图'))
+const clipPickSummary = computed(() => pickSummary(clipsAllDone.value, '片'))
+/** 一镜都没勾时「这次发 0 条」太像 bug，换成明确的不发作业提示。 */
+const frameSubmitMessage = computed(() =>
+  renderTargets.value.length
+    ? `这次发 ${renderTargets.value.length} 条图片作业，一镜一张`
+    : '这次没有勾选镜头，不会发出作业',
+)
+const clipSubmitMessage = computed(() =>
+  renderTargets.value.length
+    ? `这次发 ${renderTargets.value.length} 条视频作业，一镜一段`
+    : '这次没有勾选镜头，不会发出作业',
 )
 /** 只拦「这一批里真会发出去的」镜头：缺提示词时服务端整批拒，不是跳过它。 */
 const missingPromptInTarget = computed(() =>
@@ -2668,8 +2698,17 @@ function pickClipsPending() {
     .map((shot) => shot.id)
 }
 
+/** 确认屏表格里已出产物的行压浅底色，一眼对上「它为什么默认没勾」。 */
+function frameRowClass(record: VideoShot): string {
+  return frameUrlOf(record) ? 'render-row-done' : ''
+}
+function clipRowClass(record: VideoShot): string {
+  return record.video_job?.status === 'succeeded' ? 'render-row-done' : ''
+}
+
 async function openRender() {
-  pickAllShots()
+  // 已出图/在途的镜头默认不勾，打开就能直接确认补渲，不必手动取消一长串。
+  pickFramesPending()
   renderModal.value = true
   try {
     capacity.value = await videosApi.capacity()
@@ -2733,7 +2772,8 @@ async function loadCapacity() {
 }
 
 async function openClipRender() {
-  pickAllShots()
+  // 与首帧确认屏同口径：已出片/在途/当前档发不出去的镜头默认不勾。
+  pickClipsPending()
   clipModal.value = true
   await loadCapacity()
 }
@@ -3415,7 +3455,7 @@ const renderColumns = [
   { title: '画面', key: 'scene', ellipsis: true },
   { title: '时长', dataIndex: 'duration_s', key: 'duration', width: 70 },
   { title: '首帧提示词', key: 'prompt', width: 110 },
-  { title: '上次渲染', key: 'job', width: 100 },
+  { title: '上次渲染', key: 'job', width: 112 },
 ]
 
 const clipColumns = [
@@ -3424,7 +3464,7 @@ const clipColumns = [
   { title: '时长', dataIndex: 'duration_s', key: 'duration', width: 70 },
   { title: '生成方式', key: 'mode', width: 130 },
   { title: '这一档', key: 'ready', width: 120 },
-  { title: '上次片段', key: 'job', width: 100 },
+  { title: '上次片段', key: 'job', width: 112 },
 ]
 
 function goToSettings() {
@@ -3844,6 +3884,17 @@ onUnmounted(() => window.removeEventListener('beforeunload', guard))
 /* 一镜都没勾时把提示染成警示色，避免用户点了灰按钮却不知道为什么。 */
 .pick-empty {
   color: var(--warning, #d48806);
+}
+
+/* 整批都已渲染、没有默认勾选时用成功色，与「没勾选」的警示态区分。 */
+.pick-done {
+  color: var(--success, #389e0d);
+}
+
+/* 确认屏表格里已出产物的行压浅底：默认不入队的镜头要能一眼找出来；
+   勾选（ant-table-row-selected）与 hover 的底色优先级更高，不受影响。 */
+.render-row-done > td {
+  background: var(--success-bg);
 }
 
 .cover-meta {
