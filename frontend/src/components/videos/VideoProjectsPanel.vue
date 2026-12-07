@@ -261,15 +261,22 @@
           </a-radio-group>
           <div class="hint">剧情模式会围绕人物目标、冲突、转折与结果生成多轮对白，并在分镜里标出所属节拍。</div>
         </a-form-item>
-        <a-form-item v-if="createModal.creationMode === 'hotspot_follow'" label="生成粒度">
-          <a-radio-group v-model:value="createModal.hotspotLongTake" button-style="solid" size="small">
+        <a-form-item
+          v-if="['idea', 'hotspot_follow'].includes(createModal.creationMode)"
+          label="生成粒度"
+        >
+          <a-radio-group v-model:value="createModal.longTake" button-style="solid" size="small">
             <a-radio-button :value="true">长段多镜（推荐）</a-radio-button>
             <a-radio-button :value="false">逐镜精修</a-radio-button>
           </a-radio-group>
           <div class="hint">
-            {{ createModal.hotspotLongTake
-              ? '30秒以内一段，31-60秒最多两段；模型在段内自动切镜，默认开启原生音画。'
-              : '保留4-15秒逐镜编辑，适合精确重做单个镜头；默认开启原生音画。' }}
+            <template v-if="createModal.longTake">
+              30秒以内一段、31-60秒最多两段，模型在段内用时间轴自动切镜，人物与场景更连贯；超过15秒的段落需要 Seedance 2.5。
+              <template v-if="createModal.creationMode === 'hotspot_follow'">默认开启原生音画。</template>
+            </template>
+            <template v-else>
+              保留4-15秒逐镜编辑，适合精确重做单个镜头<template v-if="createModal.creationMode === 'hotspot_follow'">，默认开启原生音画</template>。
+            </template>
           </div>
         </a-form-item>
         <a-form-item v-if="createModal.creationMode === 'idea'" label="成片目标时长（可选）">
@@ -524,7 +531,7 @@ const createModal = reactive<{
   submitting: boolean
   creationMode: VideoCreationMode
   templateMaterialId: number | null
-  hotspotLongTake: boolean
+  longTake: boolean
   faceStrength: number
   consentConfirmed: boolean
   idea: string
@@ -540,7 +547,7 @@ const createModal = reactive<{
   submitting: false,
   creationMode: 'idea',
   templateMaterialId: null,
-  hotspotLongTake: true,
+  longTake: true,
   faceStrength: 0.8,
   consentConfirmed: false,
   idea: '',
@@ -670,7 +677,7 @@ function openCreate() {
   createModal.submitting = false
   createModal.creationMode = 'idea'
   createModal.templateMaterialId = null
-  createModal.hotspotLongTake = true
+  createModal.longTake = true
   createModal.faceStrength = 0.8
   createModal.consentConfirmed = false
   createModal.idea = ''
@@ -861,13 +868,15 @@ async function onCreate() {
       ...(isHotspot
         ? {
             params: {
-              hotspot_long_take: createModal.hotspotLongTake,
+              hotspot_long_take: createModal.longTake,
               generate_audio: true,
               tts_enabled: false,
               chain_clips: false,
             },
           }
-        : {}),
+        : isIdea
+          ? { params: { long_take: createModal.longTake } }
+          : {}),
       ...(isFaceSwap
         ? {
             face_swap: {

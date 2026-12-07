@@ -316,6 +316,7 @@ BUILTIN_WORKFLOWS: tuple[BuiltinWorkflow, ...] = (
             BuiltinInput("requirement_note", "补充要求段落", required=False),
             BuiltinInput("brief_note", "已确认的创作卡段落", required=False),
             BuiltinInput("template_note", "热点结构参考", required=False),
+            BuiltinInput("long_take_note", "长段模式段落", required=False),
             BuiltinInput("max_shots", "镜头数上限"),
         ),
         steps=(
@@ -354,6 +355,8 @@ BUILTIN_WORKFLOWS: tuple[BuiltinWorkflow, ...] = (
                     # 角色段给出人物库角色的名字与形象档案：相关镜头的 image_prompt
                     # 要写出角色名和衣着/特色，渲染时还会把形象图作为参考图注入。
                     "{{characters_note}}{{template_note}}"
+                    # 长段多镜的专项指令（普通/热点项目共用），空串时整段不渲染。
+                    "{{long_take_note}}"
                     "把它切成能直接送去生成的镜头：最多 {{max_shots}} 镜，产出分镜 JSON。"
                 ),
                 group_key="script",

@@ -24,6 +24,39 @@ TTS 配音、素材与角色注入）分别见 [video-chain.md](video-chain.md)�
 模型合法输出的档位都不会被默认值覆盖。注意尾帧链式衔接只在首帧档生效，整组走
 reference 的项目不参与同场景自动接尾帧。
 
+## 生成粒度：长段多镜与逐镜精修
+
+分镜师的默认取向是**少而整**：Seedance 单条任务就能完成一段连续表演，碎镜只会增加
+接缝处的人物漂移与光线跳变。提示词按成片时长给参考量级（15 秒以内 1-2 镜、30 秒
+左右 2-3 镜、60 秒 4-6 镜），同场景连续动作优先装进一条镜头，10 秒以上的镜头在
+`video_prompt` 里用「0-5 秒……／5-10 秒……」段内时间轴写 2-4 个内部动作段，只在
+场景切换、话题转折或节拍边界拆镜。
+
+新建项目（「一句话生成」与「热点跟拍」）的「生成粒度」单选给两档：
+
+- **长段多镜（默认推荐）**：`shots` 是生成任务列表而非剪辑镜头列表，30 秒以内一条、
+  31-60 秒最多两条均衡长段；单段允许 4-30 秒，清洗器保留模型显式时长、不按短对白
+  压缩（`fit_dialogue=False`），段内由模型按时间轴组织 3-6 个内部切镜。普通项目存
+  `params.long_take`，热点项目存 `params.hotspot_long_take`，后端 `_project_long_take`
+  任一键为真即按长段处理（时长上限放到 30 秒、注入同一段 `long_take_note` 提示词）。
+  **超过 15 秒的段落只有 Seedance 2.5 能渲**，其他型号在片段入队时按型号（不是按
+  项目类型）当场拒绝，提示切回 2.5 或把该段改到 15 秒以内。
+- **逐镜精修**：维持 4-15 秒硬区间与台词双向收口（`fit_dialogue=True`），每个镜头
+  独立首帧、独立片段，适合需要精确重做单个镜头的场景。
+
+两档都不写 DDL：参数落 `video_project.params` JSON，老项目与 MCP 写入的项目缺省
+即逐镜口径，行为与升级前完全一致。
+
+## 内容模式由用户拍板（策划师无权自行升级）
+
+单线表达（standard）与剧情对手戏（drama）是用户在创建弹窗或工作台创作卡里显式选择的，
+运行发起时随 `_script_task` 的 `expected_mode` 钉死。策划师碰到带人物冲突的选题偶尔会
+自作主张输出 `mode=drama` 与 story——`run_script` 在合并策划产物时按运行的权威模式
+收口：非 drama 运行一律剥回 `mode=standard`、`story=null`，模型编的 story 一并丢弃
+（它引用的角色不在项目角色组里，留着也过不了白名单）。提示词第 9 条同时明确禁止自行
+升级，做双重防线。drama 运行不放松：`drama_story_error` 仍要求两个有效冲突角色与至少
+两个节拍，门槛不过整轮失败并提示补齐。
+
 ## 分镜整理
 
 - **拖拽排序**：分镜列表整行可拖（原生 HTML5 drag，无第三方依赖），与上下箭头
@@ -49,8 +82,9 @@ reference 的项目不参与同场景自动接尾帧。
   或台词换算自动抬过镜长都会造成漂移），告警给出多/少几秒与调整方向。
 - **自动收口的镜头**：台词按 4.5 字/秒双向换算——念不完的镜自动抬时长、台词撑不起
   长槽位的镜自动压到「自然口播 + 12% 呼吸余量」（夹在 4-15 秒硬区间内），压掉成片里
-  静音＋静帧的慢尾巴；告警列出「第 N 镜 原秒数→落库秒数」。工作台手改的镜头只走
-  4-15 夹取，不被代码二次收口。说话人前缀（`林小夏：`）不计入口播字数。
+  静音＋静帧的慢尾巴；告警列出「第 N 镜 原秒数→落库秒数」。长段多镜项目不走这条
+  收口（`fit_dialogue=False`，硬区间放宽到 4-30 秒，保留模型显式时长）。工作台手改的
+  镜头只走时长夹取，不被代码二次收口。说话人前缀（`林小夏：`）不计入口播字数。
 - **被丢弃的镜头**：模型给了但缺首帧提示词、无法渲染的镜在清洗阶段直接丢弃，
   不占镜号；产物整体不是数组时按「一镜都没有」的明确失败处理，不在此列。
 
@@ -110,7 +144,7 @@ reference 的项目不参与同场景自动接尾帧。
 | 位置 | 职责 |
 | --- | --- |
 | `backend/app/services/videos/normalize.py` | `checkup_from_model` 纯函数体检（总时长差值、自动调长镜、丢弃镜计数）；`normalize_scene_key` 场景标识空白折叠；`clamp_shot_duration` 落库时长区间，与 `save_shots` 同一把尺子 |
-| `backend/app/services/videos/service.py` | `_script_checkup` 读侧按运行步骤原始产物现算（仅成功运行）；`save_shots` 走统一时长夹取与场景标识归一；`list_projects(keyword, order)` 白名单排序与标题转义；`compose_publish(allow_missing)` 的片段筛选、跳过留痕与 `_tts_snapshot` 起点重算 |
+| `backend/app/services/videos/service.py` | `_script_checkup` 读侧按运行步骤原始产物现算（仅成功运行）；`save_shots` 走统一时长夹取与场景标识归一；`_project_long_take`/`_long_take_note` 统一两档长段开关的时长上限、清洗口径与提示词注入；`list_projects(keyword, order)` 白名单排序与标题转义；`compose_publish(allow_missing)` 的片段筛选、跳过留痕与 `_tts_snapshot` 起点重算 |
 | `backend/app/routers/videos.py` | 列表 `q/order` 查询参数；`compose` 收 `VideoComposeIn` |
 | `backend/app/models/schemas.py` | `VideoScriptCheckup`/`VideoDurationAdjustment` 挂在 `VideoScriptRunOut.checkup`（可空）；`VideoComposeIn.allow_missing` |
 | `frontend/src/api/videos.ts` | `VideoScriptCheckup` 类型与 `VideoScriptRun.checkup` |

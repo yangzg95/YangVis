@@ -430,9 +430,11 @@ def test_script_inputs_only_attach_the_sections_that_exist(db):
         "requirement_note",
         "brief_note",
         "template_note",
+        "long_take_note",
         "max_shots",
     }
     assert plain["template_note"] == ""
+    assert plain["long_take_note"] == "", "没开长段的项目不该带长段指令"
     assert plain["brief_note"] == "", "没改过的创作卡不该被当成用户前提带进去"
     assert plain["characters_note"] == "", "没选角色的项目不该带出角色段落"
 
@@ -2948,6 +2950,155 @@ def test_hotspot_long_take_rejects_over_15s_on_other_models(db, monkeypatch):
     assert db.scalar(select(func.count(MediaJob.id))) == 0
 
 
+# ---- 普通项目的通用长段多镜 ---------------------------------------------------
+
+
+def test_long_take_note_only_attached_when_enabled(db):
+    plain = _script_inputs(_project(db))
+    assert plain["long_take_note"] == ""
+
+    project = _project(db, params={"long_take": True})
+    note = _script_inputs(_service(db).get_project(project.id))["long_take_note"]
+    assert "长段多镜模式" in note and "时间轴" in note
+
+
+def test_idea_long_take_saves_and_renders_one_30s_job(db):
+    project = _project(db, params={"long_take": True})
+    service = _service(db)
+    assert project.params["long_take"] is True
+    # 文生档不依赖首帧产物，专注验证长段时长能落库并入队。
+    service.save_shots(project.id, [_shot({"duration_s": 30, "gen_mode": MODE_T2V})])
+    assert service.shots_of(project.id)[0].duration_s == 30
+    _video_model(db, model_name=SEEDANCE_25)
+
+    jobs = service.render_clips(project.id, [])
+    assert len(jobs) == 1
+    assert jobs[0].request["params"]["duration"] == 30
+
+
+def test_idea_long_take_rejects_over_15s_on_other_models(db):
+    project = _project(db, params={"long_take": True})
+    service = _service(db)
+    service.save_shots(project.id, [_shot({"duration_s": 30, "gen_mode": MODE_T2V})])
+    _video_model(db, model_name="doubao-seedance-2-0-260128")
+
+    with pytest.raises(ValueError, match="长段多镜需要 Seedance 2.5"):
+        service.render_clips(project.id, [])
+    assert db.scalar(select(func.count(MediaJob.id))) == 0
+
+
+def test_idea_long_take_keeps_explicit_duration_in_script_run(db, monkeypatch):
+    """长段项目跑 run_script 时不按短对白压缩：30 秒镜头配短台词仍保留 30 秒。"""
+    project = _project(db, params={"long_take": True})
+    service = _service(db)
+
+    async def finish(_db, owner_id, run_id, *, step_key):
+        return SimpleNamespace(
+            parsed={
+                "title": "少镜长段测试",
+                "narration": "一段话",
+                "tags": ["测试"],
+                "cover_prompt": "封面",
+                "shots": [
+                    _shot(
+                        {
+                            "duration_s": 30,
+                            "dialogue": "这句台词很短",
+                            "video_prompt": "0-10秒推近；10-20秒环绕；20-30秒拉远收尾",
+                        }
+                    )
+                ],
+            }
+        )
+
+    monkeypatch.setattr(video_service, "finish_builtin_step", finish)
+    asyncio.run(service.run_script(project.id))
+
+    rows = service.shots_of(project.id)
+    assert len(rows) == 1
+    assert rows[0].duration_s == 30
+
+
+# ---- 内容模式由用户拍板，策划师无权自行升级 ----------------------------------
+
+
+def test_standard_run_pins_mode_when_briefer_self_elects_drama(db, monkeypatch):
+    """单线表达项目：策划师把带冲突的选题自行输出成 mode=drama 时，落库仍钉回 standard。"""
+    character = _character(db)
+    project = _project(db, character_ids=[str(character.id)])
+    service = _service(db)
+    run, steps = _script_run(db, project)
+    steps[0].status = STEP_SUCCEEDED
+    steps[0].parsed = {
+        "mode": "drama",
+        "duration_s": 15,
+        "story": {
+            "logline": "员工与老板争论方案",
+            "conflict": {"party_ids": [str(character.id)], "stake": "方案主导权"},
+            "beats": [{"id": "b1", "title": "争执", "outcome": "妥协"}],
+        },
+    }
+    db.commit()
+
+    async def finish(_db, owner_id, run_id, *, step_key):
+        return SimpleNamespace(
+            parsed={
+                "title": "方案之争",
+                "narration": "一段口播",
+                "tags": ["职场"],
+                "cover_prompt": "办公室封面",
+                "shots": [_shot({})],
+            }
+        )
+
+    monkeypatch.setattr(video_service, "finish_builtin_step", finish)
+    asyncio.run(service.run_script(project.id))
+
+    db.refresh(project)
+    assert project.brief["mode"] == "standard"
+    assert project.brief["story"] is None
+    assert len(service.shots_of(project.id)) == 1
+    assert db.get(WorkflowRun, run.id).error_msg is None
+
+
+def test_drama_run_still_rejects_a_single_conflict_party(db, monkeypatch):
+    """剧情模式的门槛不被放松：冲突方不足两个时整轮失败，提示去补齐角色。"""
+    character = _character(db)
+    project = _project(
+        db,
+        mode="drama",
+        character_ids=[str(character.id)],
+        story={
+            "logline": "员工与老板争论方案",
+            "conflict": {"party_ids": [str(character.id)], "stake": "方案主导权"},
+            "beats": [{"id": "b1", "title": "争执", "outcome": "妥协"}],
+        },
+    )
+    service = _service(db)
+    run, steps = _script_run(db, project)
+    steps[0].status = STEP_SUCCEEDED
+    steps[0].parsed = {
+        "mode": "drama",
+        "duration_s": 15,
+        "story": {
+            "conflict": {"party_ids": [str(character.id)]},
+            "beats": [{"id": "b1", "title": "争执", "outcome": "妥协"}],
+        },
+    }
+    db.commit()
+
+    async def finish(_db, owner_id, run_id, *, step_key):
+        return SimpleNamespace(parsed={"shots": [_shot({})]})
+
+    monkeypatch.setattr(video_service, "finish_builtin_step", finish)
+    asyncio.run(service.run_script(project.id))
+
+    db.refresh(run)
+    assert run.status == RUN_FAILED
+    assert "两个不同的冲突角色" in (run.error_msg or "")
+    assert service.shots_of(project.id) == []
+
+
 def test_hotspot_custom_context_is_the_script_topic(db, monkeypatch):
     context = "参考华强买瓜的热点结构，保留挑瓜质疑，人物和台词全部原创"
     project = _hotspot_project(
@@ -3018,6 +3169,8 @@ def test_hotspot_workflow_creates_editable_shots_without_source_video(db, monkey
     assert project.template_analysis.startswith("开场快速抛冲突")
     assert calls == ["保留冲突节奏，改成原创办公室剧情"]
     assert project.template_analysis in run.inputs["template_note"]
+    # 长段指令已从 template_note 抽到与普通项目共用的 long_take_note。
+    assert "长段多镜模式" in run.inputs["long_take_note"]
     detail = service.to_detail(project)
     assert detail.hotspot_analysis == project.template_analysis
     assert detail.template_url.endswith(template.rel_path)

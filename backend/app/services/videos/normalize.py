@@ -208,7 +208,7 @@ def checkup_from_model(
         order += 1
         dialogue = text_of(item.get("dialogue"), 512)
         raw_seconds = _duration_of(item.get("duration_s"))
-        # 与落库路径同一套换算；热点长段保留显式时长，不按短对白压缩。
+        # 与落库路径同一套换算；长段多镜模式保留显式时长，不按短对白压缩。
         fitted = (
             fit_duration_s(dialogue, raw_seconds, max_duration_s)
             if fit_dialogue

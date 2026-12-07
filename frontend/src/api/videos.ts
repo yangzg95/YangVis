@@ -110,6 +110,8 @@ export interface VideoParams {
   template_segments?: Record<string, string>
   /** 热点长段多镜：单个生成段可到30秒，内部由模型组织多个镜头。 */
   hotspot_long_take?: boolean
+  /** 通用长段多镜（普通一句话生成项目）：语义同上，需要 Seedance 2.5，两键任一为真即按长段处理。 */
+  long_take?: boolean
   /** 热点分析协议版本，用于让旧缓存失效。 */
   hotspot_analysis_version?: number
 }

@@ -255,7 +255,7 @@
                       />
                       <div class="hint">
                         {{ SHOT_MIN_S }}-{{ shotMaxS }} 秒；
-                        {{ shotMaxS > SHOT_MAX_S ? '热点长段由模型在段内组织多个剪辑镜头，需要 Seedance 2.5。' : '普通逐镜模式按最低一档模型的渲染窗口限制。' }}
+                        {{ shotMaxS > SHOT_MAX_S ? '长段多镜由模型在段内组织多个剪辑镜头，超过 15 秒的段落需要 Seedance 2.5。' : '逐镜模式按最低一档模型的渲染窗口限制。' }}
                       </div>
                     </a-form-item>
                   </a-col>
@@ -1567,7 +1567,10 @@ const MAX_SHOTS = 12
 const PROMPT_MAX = 480
 const SHOT_MIN_S = 4
 const SHOT_MAX_S = 15
-const shotMaxS = computed(() => params.hotspot_long_take ? 30 : SHOT_MAX_S)
+// 通用 long_take 与热点遗留的 hotspot_long_take 任一为真，即按长段放开到 30 秒。
+const shotMaxS = computed(() =>
+  params.long_take || params.hotspot_long_take ? 30 : SHOT_MAX_S,
+)
 const MAX_REFS_PER_SHOT = 4
 const MAX_SEGMENTS = 8
 

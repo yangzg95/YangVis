@@ -265,27 +265,39 @@ def _hotspot_analysis_current(project: VideoProject) -> bool:
     ) == ANALYSIS_VERSION
 
 
+def _project_long_take(project: VideoProject) -> bool:
+    """项目是否按长段多镜组织：通用 ``long_take`` 与热点遗留的 ``hotspot_long_take``
+    任一为真即可。长段的时长上限、清洗口径与提示词段落都只认这一个判断。"""
+    params = project.params or {}
+    return bool(params.get("long_take")) or bool(params.get("hotspot_long_take"))
+
+
+# 长段模式给分镜师的专项指令：普通项目与热点项目共用同一段，热点只在前面另附
+# 抽帧分析与原创边界。改时间轴口径时两处一起生效，别再各写一份。
+_LONG_TAKE_NOTE = (
+    "长段多镜模式（覆盖通用逐镜规则）：shots 数组是生成任务列表，不是剪辑镜头列表。"
+    "成片不超过30秒时只输出1条shot；31-60秒最多输出2条、时长均衡，绝不能拆成十几个任务。"
+    "每条shot的duration_s允许4-30秒，保持你设定的时间，不要按短对白压缩。"
+    "在该shot的video_prompt内用0-...秒时间轴写3-6个内部镜头，写清每次切镜、连续主体动作、"
+    "明确可见的镜头位移和每段台词；动作贯穿全段，除结尾0.3秒外禁止静止、定格或照片式画面。"
+    "image_prompt仍填写整段起始画面，供后备首帧使用。\n\n"
+)
+
+
+def _long_take_note(project: VideoProject) -> str:
+    return _LONG_TAKE_NOTE if _project_long_take(project) else ""
+
+
 def _hotspot_note(project: VideoProject) -> str:
     if not _hotspot_analysis_current(project):
         return ""
     analysis = str(project.template_analysis or "").strip()
-    long_take = bool((project.params or {}).get("hotspot_long_take"))
-    long_note = (
-        "热点长段多镜模式（覆盖通用逐镜规则）：shots 数组是生成任务列表，不是剪辑镜头列表。"
-        "成片不超过30秒时只输出1条shot；31-60秒最多输出2条、时长均衡，绝不能拆成十几个任务。"
-        "每条shot的duration_s允许4-30秒，保持你设定的时间，不要按短对白压缩。"
-        "在该shot的video_prompt内用0-...秒时间轴写3-6个内部镜头，写清每次切镜、连续主体动作、"
-        "明确可见的镜头位移和每段台词；动作贯穿全段，除结尾0.3秒外禁止静止、定格或照片式画面。"
-        "image_prompt仍填写整段起始画面，供后备首帧使用。\n\n"
-        if long_take
-        else ""
-    )
     return (
         "热点跟拍模式：以下结论来自热点视频的本地抽帧视觉理解，不是原视频引用。"
         "只借鉴题材机制、冲突、节奏与镜头组织，按本项目角色和用户要求重新创作。"
         "不得识别或复刻真实人物、具体作品角色、品牌、原台词、音乐、字幕和标志性画面；"
         "不要把源视频写进任何镜头素材引用，也不要承诺逐镜或逐帧还原。\n\n"
-        f"{long_note}热点结构分析（仅作为原创策划参考）：\n{analysis}\n\n"
+        f"热点结构分析（仅作为原创策划参考）：\n{analysis}\n\n"
     )
 
 
@@ -326,6 +338,8 @@ def _script_inputs(
         "brief_note": brief_note,
         # 热点跟拍只注入抽帧结构分析；直接模板重制不进入这条脚本工作流。
         "template_note": _hotspot_note(project),
+        # 长段模式的专项指令：普通项目与热点项目共用，空串时模板整段不渲染。
+        "long_take_note": _long_take_note(project),
         "max_shots": str(settings.VIDEO_MAX_SHOTS),
     }
 
@@ -536,14 +550,8 @@ class VideoService:
         """
         return MODE_REFERENCE if self._cast_fully_assetized(project) else MODE_FIRST_FRAME
 
-    @staticmethod
-    def _hotspot_long_take(project: VideoProject) -> bool:
-        return project.creation_mode == "hotspot_follow" and bool(
-            (project.params or {}).get("hotspot_long_take")
-        )
-
     def _shot_duration_limit(self, project: VideoProject) -> int:
-        return 30 if self._hotspot_long_take(project) else SHOT_MAX_S
+        return 30 if _project_long_take(project) else SHOT_MAX_S
 
     # -- 模型门槛 -------------------------------------------------------------
 
@@ -1209,7 +1217,7 @@ class VideoService:
                 self._db, self._owner_id, run.id, step_key=STEP_SCRIPT
             )
             script = step.parsed or {}
-            long_take = self._hotspot_long_take(project)
+            long_take = _project_long_take(project)
             shots = shots_from_model(
                 script.get("shots"),
                 max_duration_s=self._shot_duration_limit(project),
@@ -1224,6 +1232,13 @@ class VideoService:
                 raise ValueError("生成期间内容模式已切换，本轮结果未覆盖项目，请重新生成")
 
             brief = self._brief_after_run(project, run.id, len(shots))
+            if run_mode != "drama":
+                # 内容模式是用户在创建/工作台拍板的：单线表达项目里，策划师碰到带人物
+                # 冲突的选题偶尔会自作主张输出 mode=drama 与 story。不在这里剥回去，
+                # 单角色项目就会被剧情门槛整轮拒掉，用户看到与自己选择矛盾的报错。
+                # 模型编的 story 同时丢弃——它引用的角色不在项目角色组里，留着也用不了。
+                brief["mode"] = "standard"
+                brief["story"] = None
             story_error = drama_story_error(brief, project.character_ids)
             if story_error:
                 raise ValueError(story_error)
@@ -2589,7 +2604,7 @@ class VideoService:
                 script_row.parsed,
                 target_s,
                 max_duration_s=self._shot_duration_limit(project),
-                fit_dialogue=not self._hotspot_long_take(project),
+                fit_dialogue=not _project_long_take(project),
             ),
             drama_issues=drama_issues,
         )

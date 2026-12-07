@@ -3100,7 +3100,11 @@ class VideoParams(BaseModel):
     # 热点抽帧/分析协议版本；旧版缓存在下次生成时自动失效。
     hotspot_analysis_version: int = 0
     # 热点长段多镜：一个生成段内部包含多个剪辑镜头，时长可到 Seedance 2.5 的 30 秒。
+    # 热点项目沿用此键；普通项目用下面的通用 long_take，两键任一为真即按长段处理。
     hotspot_long_take: bool = False
+    # 通用长段多镜（普通「一句话生成」项目）：shots 是生成任务而非剪辑镜头，
+    # 单段可到 30 秒，清洗器保留模型显式时长、不按短对白压缩。需要 Seedance 2.5。
+    long_take: bool = False
 
 
 class VideoStyle(BaseModel):
