@@ -201,6 +201,19 @@ def test_video_storyboarder_declares_silence_when_dialogue_is_empty():
     assert "看不到面部" in prompt
 
 
+def test_video_agents_keep_the_fourth_wall_rule():
+    """演绎/剧情片不许跳出角色喊关注：运营话术混进故事世界会让角色出戏，
+    两个人设各有一条同口径规则，改 prompt 时别顺手删了。"""
+    by_slug = {agent.slug: agent.system_prompt for agent in BUILTIN_AGENTS}
+    for slug in ("video-briefer", "video-storyboarder"):
+        prompt = by_slug[slug]
+        assert "第四面墙" in prompt, slug
+        assert "点关注" in prompt, slug
+    # 分镜师要给出故事内悬念的正确写法，而不是只禁不导。
+    assert "故事内悬念" in by_slug["video-storyboarder"]
+    assert "狐尾尖" in by_slug["video-storyboarder"]
+
+
 def test_every_workflow_step_points_at_an_agent_that_exists():
     # 步骤里是一个裸字符串 agent_slug，没有任何静态引用会跟着改名一起红。
     from app.services.workflows.builtin import BUILTIN_WORKFLOWS
