@@ -317,6 +317,7 @@ BUILTIN_WORKFLOWS: tuple[BuiltinWorkflow, ...] = (
             BuiltinInput("brief_note", "已确认的创作卡段落", required=False),
             BuiltinInput("template_note", "热点结构参考", required=False),
             BuiltinInput("long_take_note", "长段模式段落", required=False),
+            BuiltinInput("research_note", "联网资料段落", required=False),
             BuiltinInput("max_shots", "镜头数上限"),
         ),
         steps=(
@@ -325,7 +326,7 @@ BUILTIN_WORKFLOWS: tuple[BuiltinWorkflow, ...] = (
                 agent_slug="video-briefer",
                 prompt_tpl=(
                     "{{platform_note}}{{style_note}}{{characters_note}}"
-                    "{{requirement_note}}{{brief_note}}{{template_note}}"
+                    "{{requirement_note}}{{brief_note}}{{template_note}}{{research_note}}"
                     "想法：\n\"\"\"\n{{idea}}\n\"\"\"\n\n"
                     "请先定这条短视频的创作卡：把「凭什么让人看完」说清楚，产出 JSON。"
                 ),
@@ -625,6 +626,7 @@ async def finish_builtin_step(
     run_id: int,
     *,
     step_key: Optional[str] = None,
+    start_group_index: int = 0,
 ) -> WorkflowRunStep:
     """跑完一条内置工作流，返回它产出结果的那一步。
 
@@ -642,11 +644,17 @@ async def finish_builtin_step(
 
     ``step_key`` 省略时取最后一个成功步骤：内置流程基本都是单步，调用方不必
     跟着定义里的 key 改一遍。
+
+    ``start_group_index`` > 0 是断点续跑：该下标之前的组不执行（调用方需已把上游
+    产物预写进本运行的步骤行），上下文按这些行重建。目前只有短视频的创作卡复用走
+    这条路径，其他功能默认 0、行为与原来完全一致。
     """
     workflows = WorkflowService(db, owner_id)
     run = workflows.get_run(run_id)
 
-    async for event, payload in execute_run(owner_id=owner_id, run_id=run_id):
+    async for event, payload in execute_run(
+        owner_id=owner_id, run_id=run_id, start_group_index=start_group_index
+    ):
         if event == "step_end" and payload.get("error"):
             logger.info(
                 "workflow %s step %s failed: %s",

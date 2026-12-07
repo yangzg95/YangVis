@@ -112,6 +112,8 @@ export interface VideoParams {
   hotspot_long_take?: boolean
   /** 通用长段多镜（普通一句话生成项目）：语义同上，需要 Seedance 2.5，两键任一为真即按长段处理。 */
   long_take?: boolean
+  /** 联网查资料：脚本生成前先调搜索类 MCP，把实时资料注入策划步；未配搜索 MCP 时后端会拒绝。 */
+  web_research?: boolean
   /** 热点分析协议版本，用于让旧缓存失效。 */
   hotspot_analysis_version?: number
 }
@@ -192,6 +194,8 @@ export interface VideoScriptStep {
   /** 在跑的那一步靠它算「已跑多久」；还没轮到就没有。 */
   started_at: string | null
   finished_at: string | null
+  /** 创作卡复用步：未调模型，产物复制自上一次输入相同的成功运行。 */
+  reused?: boolean
 }
 
 /** 清洗层替模型改过时长的一镜：raw_s 是模型原值，duration_s 是落库值。 */

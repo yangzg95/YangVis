@@ -3105,6 +3105,9 @@ class VideoParams(BaseModel):
     # 通用长段多镜（普通「一句话生成」项目）：shots 是生成任务而非剪辑镜头，
     # 单段可到 30 秒，清洗器保留模型显式时长、不按短对白压缩。需要 Seedance 2.5。
     long_take: bool = False
+    # 联网查资料：脚本生成前先调一次搜索类 MCP，把结果注入策划步输入。
+    # 搜索源按 MCP 工具快照自动发现，没配/没测通则在创建或运行时明确报错。
+    web_research: bool = False
 
 
 class VideoStyle(BaseModel):
@@ -3503,6 +3506,8 @@ class VideoScriptStepOut(BaseModel):
     elapsed_ms: Optional[int] = None
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
+    # 创作卡复用步：没有实际调模型（prompt 为空、耗时 0），产物复制自上一次成功运行。
+    reused: bool = False
 
 
 class VideoDurationAdjustment(BaseModel):

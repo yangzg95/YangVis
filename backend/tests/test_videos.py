@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ from app.deps import require_user
 from app.main import app
 from app.models.entities import (
     MaterialAsset,
+    McpServer,
     MediaJob,
     ModelConfig,
     PublishJob,
@@ -95,6 +97,7 @@ from app.services.workflows import (
     SUBJECT_VIDEO_PROJECT,
 )
 from app.services.workflows.builtin import seed_builtin_workflows
+from app.services.workflows.defs import WorkflowService
 
 settings = get_settings()
 OWNER = 1
@@ -431,10 +434,12 @@ def test_script_inputs_only_attach_the_sections_that_exist(db):
         "brief_note",
         "template_note",
         "long_take_note",
+        "research_note",
         "max_shots",
     }
     assert plain["template_note"] == ""
     assert plain["long_take_note"] == "", "没开长段的项目不该带长段指令"
+    assert plain["research_note"] == "", "建运行时还没联网，资料段必须是空串"
     assert plain["brief_note"] == "", "没改过的创作卡不该被当成用户前提带进去"
     assert plain["characters_note"] == "", "没选角色的项目不该带出角色段落"
 
@@ -2992,7 +2997,7 @@ def test_idea_long_take_keeps_explicit_duration_in_script_run(db, monkeypatch):
     project = _project(db, params={"long_take": True})
     service = _service(db)
 
-    async def finish(_db, owner_id, run_id, *, step_key):
+    async def finish(_db, owner_id, run_id, *, step_key, start_group_index=0):
         return SimpleNamespace(
             parsed={
                 "title": "少镜长段测试",
@@ -3040,7 +3045,7 @@ def test_standard_run_pins_mode_when_briefer_self_elects_drama(db, monkeypatch):
     }
     db.commit()
 
-    async def finish(_db, owner_id, run_id, *, step_key):
+    async def finish(_db, owner_id, run_id, *, step_key, start_group_index=0):
         return SimpleNamespace(
             parsed={
                 "title": "方案之争",
@@ -3087,7 +3092,7 @@ def test_drama_run_still_rejects_a_single_conflict_party(db, monkeypatch):
     }
     db.commit()
 
-    async def finish(_db, owner_id, run_id, *, step_key):
+    async def finish(_db, owner_id, run_id, *, step_key, start_group_index=0):
         return SimpleNamespace(parsed={"shots": [_shot({})]})
 
     monkeypatch.setattr(video_service, "finish_builtin_step", finish)
@@ -3096,6 +3101,270 @@ def test_drama_run_still_rejects_a_single_conflict_party(db, monkeypatch):
     db.refresh(run)
     assert run.status == RUN_FAILED
     assert "两个不同的冲突角色" in (run.error_msg or "")
+    assert service.shots_of(project.id) == []
+
+
+# ---- 创作卡复用：输入不变时第二次生成跳过策划步 ------------------------------
+
+
+def _settled_successful_run(db, project: VideoProject, *, brief_parsed: dict) -> WorkflowRun:
+    """把项目当前那条 pending 运行手动落成一次成功的两步运行（不调模型）。"""
+    run = db.scalar(
+        select(WorkflowRun)
+        .where(WorkflowRun.subject_ref == str(project.id))
+        .order_by(WorkflowRun.id.desc())
+    )
+    steps = list(
+        db.scalars(
+            select(WorkflowRunStep)
+            .where(WorkflowRunStep.run_id == run.id)
+            .order_by(WorkflowRunStep.sort_order)
+        ).all()
+    )
+    brief_step, script_step = steps
+    brief_step.status = STEP_SUCCEEDED
+    brief_step.parsed = brief_parsed
+    brief_step.output = json.dumps(brief_parsed, ensure_ascii=False)
+    # 真实执行的步骤必写 prompt：复用判定的读侧标识就靠它与复用步区分。
+    brief_step.prompt = "创作卡渲染 prompt"
+    brief_step.elapsed_ms = 3200
+    script_step.status = STEP_SUCCEEDED
+    script_step.parsed = {"shots": []}
+    script_step.prompt = "分镜渲染 prompt"
+    script_step.elapsed_ms = 5100
+    run.status = RUN_SUCCEEDED
+    run.elapsed_ms = 8300
+    db.commit()
+    return run
+
+
+def _patch_finish_capturing_start_group(monkeypatch) -> dict:
+    captured: dict = {}
+
+    async def finish(_db, owner_id, run_id, *, step_key, start_group_index=0):
+        captured["start_group_index"] = start_group_index
+        return SimpleNamespace(
+            parsed={
+                "title": "少镜长段测试",
+                "narration": "一段话",
+                "tags": ["测试"],
+                "cover_prompt": "封面",
+                "shots": [_shot({})],
+            }
+        )
+
+    monkeypatch.setattr(video_service, "finish_builtin_step", finish)
+    return captured
+
+
+def test_script_run_reuses_brief_when_inputs_unchanged(db, monkeypatch):
+    project = _project(db)
+    service = _service(db)
+    brief_parsed = {"mode": "standard", "duration_s": 15, "hook": "先抛结论"}
+    first_run = _settled_successful_run(db, project, brief_parsed=brief_parsed)
+
+    service.start_script(project.id)
+    new_run = db.scalar(
+        select(WorkflowRun)
+        .where(WorkflowRun.subject_ref == str(project.id))
+        .order_by(WorkflowRun.id.desc())
+    )
+    assert new_run.id != first_run.id
+    captured = _patch_finish_capturing_start_group(monkeypatch)
+
+    asyncio.run(service.run_script(project.id))
+
+    # 续跑从分镜组开始，策划步没有调模型。
+    assert captured["start_group_index"] == 1
+    brief_row = next(
+        row
+        for row in WorkflowService(db, OWNER).run_steps(new_run.id)
+        if row.key == "brief"
+    )
+    assert brief_row.status == STEP_SUCCEEDED
+    assert brief_row.prompt is None and brief_row.trace is None
+    assert brief_row.elapsed_ms == 0
+    assert brief_row.parsed == brief_parsed
+    assert len(service.shots_of(project.id)) == 1
+    detail = service.to_detail(service.get_project(project.id))
+    brief_out = next(step for step in detail.script_run.steps if step.key == "brief")
+    script_out = next(step for step in detail.script_run.steps if step.key == "script")
+    assert brief_out.reused is True
+    assert script_out.reused is False
+
+
+def test_script_run_reruns_brief_when_inputs_changed(db, monkeypatch):
+    project = _project(db)
+    service = _service(db)
+    _settled_successful_run(
+        db, project, brief_parsed={"mode": "standard", "duration_s": 15}
+    )
+
+    # 补充要求变化会改变运行输入快照，必须重新走完整两步。
+    service.start_script(project.id, requirement="结尾要一句口号")
+    captured = _patch_finish_capturing_start_group(monkeypatch)
+    asyncio.run(service.run_script(project.id))
+
+    assert captured["start_group_index"] == 0
+    new_run = db.scalar(
+        select(WorkflowRun)
+        .where(WorkflowRun.subject_ref == str(project.id))
+        .order_by(WorkflowRun.id.desc())
+    )
+    brief_row = next(
+        row for row in WorkflowService(db, OWNER).run_steps(new_run.id) if row.key == "brief"
+    )
+    # 打桩的 finish 不会真跑步骤：从头跑时策划步保持 pending，证明没被预写复用。
+    assert brief_row.status == "pending"
+
+
+def test_script_run_does_not_reuse_brief_after_failed_run(db, monkeypatch):
+    project = _project(db)
+    service = _service(db)
+    failed_run, _ = _script_run(db, project)
+    failed_run.status = RUN_FAILED
+    failed_run.error_msg = "模型没有产出任何合法镜头"
+    db.commit()
+
+    service.start_script(project.id)
+    captured = _patch_finish_capturing_start_group(monkeypatch)
+    asyncio.run(service.run_script(project.id))
+
+    assert captured["start_group_index"] == 0
+
+
+# ---- 联网查资料：搜索 MCP 预处理与创作卡复用的配合 ----------------------------
+
+
+def _search_mcp_server(db, owner_id: int = OWNER) -> McpServer:
+    server = McpServer(
+        owner_id=owner_id,
+        name="千帆搜索",
+        transport="streamable_http",
+        url="http://localhost:1/mcp",
+        enabled=True,
+        last_test_ok=True,
+        tools_snapshot=[
+            {
+                "name": "webSearch",
+                "description": "联网搜索网页",
+                "input_schema": {"properties": {"query": {"type": "string"}}},
+            }
+        ],
+    )
+    db.add(server)
+    db.commit()
+    return server
+
+
+def test_create_project_with_web_research_requires_search_mcp(db):
+    with pytest.raises(ValueError, match="MCP"):
+        _project(db, params={"web_research": True})
+
+    _search_mcp_server(db)
+    project = _project(db, params={"web_research": True}, start_run=False)
+    assert project.params["web_research"] is True
+
+
+def test_web_research_injects_search_results_into_run_inputs(db, monkeypatch):
+    _search_mcp_server(db)
+    project = _project(db, params={"web_research": True}, start_run=False)
+    service = _service(db)
+    service.start_script(project.id)
+    searches: list[str] = []
+
+    async def fake_research(sdb, owner_id, query):
+        searches.append(query)
+        return "热点背景：某事件三天内登顶热搜"
+
+    monkeypatch.setattr(video_service, "research_topic", fake_research)
+    captured = _patch_finish_capturing_start_group(monkeypatch)
+
+    asyncio.run(service.run_script(project.id))
+
+    assert searches == [project.idea]
+    assert captured["start_group_index"] == 0
+    run = db.scalar(
+        select(WorkflowRun)
+        .where(WorkflowRun.subject_ref == str(project.id))
+        .order_by(WorkflowRun.id.desc())
+    )
+    note = run.inputs["research_note"]
+    assert "热点背景" in note and "联网资料" in note
+
+
+def test_web_research_disabled_makes_no_search_call(db, monkeypatch):
+    _search_mcp_server(db)
+    project = _project(db, start_run=False)
+    service = _service(db)
+    service.start_script(project.id)
+
+    async def fake_research(sdb, owner_id, query):
+        raise AssertionError("没开联网就不该调搜索")
+
+    monkeypatch.setattr(video_service, "research_topic", fake_research)
+    _patch_finish_capturing_start_group(monkeypatch)
+
+    asyncio.run(service.run_script(project.id))
+
+    run = db.scalar(
+        select(WorkflowRun)
+        .where(WorkflowRun.subject_ref == str(project.id))
+        .order_by(WorkflowRun.id.desc())
+    )
+    assert run.inputs["research_note"] == ""
+
+
+def test_web_research_skips_search_when_brief_is_reused(db, monkeypatch):
+    _search_mcp_server(db)
+    # 与 test_script_run_reuses_brief_when_inputs_unchanged 同构：创建即建首个 run
+    # （brief_note 固定空串），不手改创作卡，两次运行除 research_note 外输入天然一致。
+    project = _project(db, params={"web_research": True})
+    service = _service(db)
+
+    # 第一次运行：把创建时建的 run 手工落成成功（brief 步带 parsed），补上联网资料。
+    first_run = _settled_successful_run(
+        db, project, brief_parsed={"mode": "standard", "duration_s": 15, "hook": "先抛结论"}
+    )
+    first_run.inputs = {
+        **first_run.inputs,
+        "research_note": video_service._research_note("同一份热点资料"),
+    }
+    db.commit()
+
+    # 第二次运行：输入没变，预填资料后 brief 复用应命中，搜索一次都不能再调。
+    service.start_script(project.id)
+    calls = []
+
+    async def unreachable_research(sdb, owner_id, query):
+        calls.append(query)
+        return "不该被调用"
+
+    monkeypatch.setattr(video_service, "research_topic", unreachable_research)
+    captured = _patch_finish_capturing_start_group(monkeypatch)
+    asyncio.run(service.run_script(project.id))
+
+    assert calls == []
+    assert captured["start_group_index"] == 1
+
+
+def test_web_research_failure_fails_the_run_without_shots(db, monkeypatch):
+    _search_mcp_server(db)
+    project = _project(db, params={"web_research": True}, start_run=False)
+    service = _service(db)
+    service.start_script(project.id)
+
+    async def broken_research(sdb, owner_id, query):
+        raise ValueError("联网搜索调用失败（MCP 服务「千帆搜索」）：连接被拒绝")
+
+    monkeypatch.setattr(video_service, "research_topic", broken_research)
+    run, _ = _script_run(db, project)
+
+    asyncio.run(service.run_script(project.id))
+
+    db.refresh(run)
+    assert run.status == RUN_FAILED
+    assert "联网搜索" in (run.error_msg or "")
     assert service.shots_of(project.id) == []
 
 
@@ -3148,7 +3417,7 @@ def test_hotspot_workflow_creates_editable_shots_without_source_video(db, monkey
         calls.append(requirement)
         return "开场快速抛冲突，中段两次升级，结尾用动作回收。"
 
-    async def finish(_db, owner_id, run_id, *, step_key):
+    async def finish(_db, owner_id, run_id, *, step_key, start_group_index=0):
         assert step_key == "script"
         return SimpleNamespace(
             parsed={

@@ -24,6 +24,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -98,6 +99,7 @@ from app.services.publish import (
     PUBLISH_QUEUED,
 )
 from app.services.videos.dialogue import parse_dialogue_turns
+from app.services.videos.research import discover_search_tool, research_topic
 from app.services.videos.normalize import (
     checkup_from_model,
     clamp_shot_duration,
@@ -125,6 +127,7 @@ from app.services.workflows import (
     RUN_PENDING,
     RUN_RUNNING,
     RUN_SUCCEEDED,
+    STEP_PENDING,
     STEP_SUCCEEDED,
     SUBJECT_UPLOADED,
     SUBJECT_VIDEO_PROJECT,
@@ -288,6 +291,17 @@ def _long_take_note(project: VideoProject) -> str:
     return _LONG_TAKE_NOTE if _project_long_take(project) else ""
 
 
+# 联网资料的包装段：告诉策划师这些文字的身份（事实参考而非台词素材），
+# 避免把搜索词、结果编号、网址直接写进对白与画面提示词。
+def _research_note(text: str) -> str:
+    return (
+        "联网资料（来自搜索类 MCP 的实时结果，作为策划的事实参考：资料里没有的"
+        "信息不要编造；不要把搜索词、结果编号、网址写进台词、narration 或画面"
+        "提示词；选题需要时用不点名的通用表达）：\n"
+        f"{text}\n\n"
+    )
+
+
 def _hotspot_note(project: VideoProject) -> str:
     if not _hotspot_analysis_current(project):
         return ""
@@ -340,6 +354,8 @@ def _script_inputs(
         "template_note": _hotspot_note(project),
         # 长段模式的专项指令：普通项目与热点项目共用，空串时模板整段不渲染。
         "long_take_note": _long_take_note(project),
+        # 联网资料在 run_script 预处理后回写进 run.inputs，建运行时还没搜，给空串。
+        "research_note": "",
         "max_shots": str(settings.VIDEO_MAX_SHOTS),
     }
 
@@ -832,6 +848,14 @@ class VideoService:
             project_params.update(tts_enabled=False, chain_clips=False)
         if creation_mode == "face_swap":
             project_params["generate_audio"] = False
+        if start_run and project_params.get("web_research"):
+            # 创建即跑时提前验证搜索源：别等后台任务起来才发现没有可用 MCP，
+            # 给用户留下一个必失败的运行。运行时 research_topic 内还有一道兜底。
+            if discover_search_tool(self._db, self._owner_id) is None:
+                raise ValueError(
+                    "「联网查资料」需要一个已测通的搜索类 MCP 服务：请到"
+                    "「模型与集成 → MCP 服务」添加并测试连通，或取消该开关"
+                )
 
         project = VideoProject(
             owner_id=self._owner_id,
@@ -1073,6 +1097,65 @@ class VideoService:
 
     # -- 脚本阶段 -------------------------------------------------------------
 
+    def _reuse_previous_brief(self, project: VideoProject, run: WorkflowRun) -> int:
+        """能复用上一次成功运行的创作卡时，把 brief 步预写成成功并返回续跑起点 1。
+
+        判据是两次运行的**渲染输入快照完全相等**：``run.inputs`` 已含想法、平台、
+        风格、角色档案、补充要求、用户确认卡、热点分析与长段开关等全部变量，任何
+        一项变化都会让 dict 不等，自然回落完整两步。只认同项目上一次**成功**运行，
+        失败/在途/被留存清理删掉的都不算。
+
+        复用步不调模型：不写 prompt/trace/model_config，``elapsed_ms`` 固定 0，
+        读侧按「成功且没有 prompt」把它标成 reused。返回 0 表示这次要从头跑。
+        """
+        # 要的是当前 run 之前最近一次**成功**运行（latest_run 只会返回最新一条，
+        # 即当前新 run 自身）；查询口径与资料预填共用同一个 helper。
+        previous = self._previous_succeeded_run(project, run)
+        if previous is None or (previous.inputs or {}) != (run.inputs or {}):
+            return 0
+        workflow_service = WorkflowService(self._db, self._owner_id)
+        prev_brief = next(
+            (
+                row
+                for row in workflow_service.run_steps(previous.id)
+                if row.key == STEP_BRIEF
+            ),
+            None,
+        )
+        if (
+            prev_brief is None
+            or prev_brief.status != STEP_SUCCEEDED
+            or prev_brief.parsed is None
+        ):
+            return 0
+        brief_row = next(
+            (
+                row
+                for row in workflow_service.run_steps(run.id)
+                if row.key == STEP_BRIEF
+            ),
+            None,
+        )
+        if brief_row is None or brief_row.status != STEP_PENDING:
+            return 0
+        now = db_now()
+        brief_row.status = STEP_SUCCEEDED
+        # deepcopy：两次运行不该在内存里共享同一个可变 JSON 对象。
+        brief_row.parsed = copy.deepcopy(prev_brief.parsed)
+        brief_row.output = prev_brief.output
+        brief_row.error_msg = None
+        brief_row.started_at = now
+        brief_row.finished_at = now
+        brief_row.elapsed_ms = 0
+        self._db.commit()
+        logger.info(
+            "video brief reused: project=%s run=%s reused_from_run=%s",
+            project.id,
+            run.id,
+            previous.id,
+        )
+        return 1
+
     def _start_script_run(self, project: VideoProject, brief_note: str = "") -> WorkflowRun:
         return start_builtin(
             self._db,
@@ -1182,6 +1265,43 @@ class VideoService:
         self._db.refresh(run)
         return run
 
+    def _previous_succeeded_run(self, project: VideoProject, run: WorkflowRun) -> Optional[WorkflowRun]:
+        """本项目在当前运行之前最近一次成功运行；没有则 None。"""
+        return self._db.scalars(
+            select(WorkflowRun)
+            .where(
+                WorkflowRun.owner_id == self._owner_id,
+                WorkflowRun.subject_kind == SUBJECT_VIDEO_PROJECT,
+                WorkflowRun.subject_ref == str(project.id),
+                WorkflowRun.id != run.id,
+                WorkflowRun.status == RUN_SUCCEEDED,
+            )
+            .order_by(WorkflowRun.id.desc())
+            .limit(1)
+        ).first()
+
+    def _prefill_previous_research(
+        self, project: VideoProject, run: WorkflowRun
+    ) -> WorkflowRun:
+        """把上次成功运行的联网资料预填进本次输入，给 brief 复用一个命中机会。
+
+        不预填的话，新运行的 ``research_note`` 建运行时是空串，与旧运行（含资料
+        文本）永远不相等，「什么都没改就重新生成」会被迫重新搜索并重跑策划步。
+        预填后输入真没变时整条输入快照相等，brief 复用直接命中、搜索也省了。
+        """
+        previous = self._previous_succeeded_run(project, run)
+        cached = ""
+        if previous is not None:
+            cached = str((previous.inputs or {}).get("research_note") or "")
+        if not cached:
+            return run
+        inputs = dict(run.inputs or {})
+        inputs["research_note"] = cached
+        run.inputs = inputs
+        self._db.commit()
+        self._db.refresh(run)
+        return run
+
     async def run_script(
         self, project_id: int, expected_mode: Optional[str] = None
     ) -> None:
@@ -1213,8 +1333,33 @@ class VideoService:
         try:
             if project.creation_mode == "hotspot_follow":
                 run = await self._prepare_hotspot_analysis(project, run)
+            if bool((project.params or {}).get("web_research")):
+                # 先预填旧资料，让「输入没变」的重新生成有机会命中 brief 复用；
+                # 必须排在复用判定之前、热点分析之后（后者可能回写 run.inputs）。
+                run = self._prefill_previous_research(project, run)
+            # 输入与上次成功运行完全一致时复用创作卡：brief 步预写成功、只跑分镜步，
+            # 省一次模型调用。必须排在热点分析与资料预填之后——它们都可能回写 inputs。
+            start_group_index = self._reuse_previous_brief(project, run)
+            if (
+                start_group_index == 0
+                and bool((project.params or {}).get("web_research"))
+            ):
+                # 复用未命中才真正联网：搜索词取想法原文，结果快照进本次运行输入，
+                # 与热点分析同构，策划师只面对文本、不直接调工具。
+                research = await research_topic(
+                    self._db, self._owner_id, project.idea or ""
+                )
+                inputs = dict(run.inputs or {})
+                inputs["research_note"] = _research_note(research)
+                run.inputs = inputs
+                self._db.commit()
+                self._db.refresh(run)
             step = await finish_builtin_step(
-                self._db, self._owner_id, run.id, step_key=STEP_SCRIPT
+                self._db,
+                self._owner_id,
+                run.id,
+                step_key=STEP_SCRIPT,
+                start_group_index=start_group_index,
             )
             script = step.parsed or {}
             long_take = _project_long_take(project)
@@ -2557,6 +2702,8 @@ class VideoService:
                     elapsed_ms=row.elapsed_ms,
                     started_at=row.started_at,
                     finished_at=row.finished_at,
+                    # 真实执行的步骤在调模型前必写 prompt；复用步没调模型，prompt 为空。
+                    reused=row.status == STEP_SUCCEEDED and not row.prompt,
                 )
                 for row in rows
             ],

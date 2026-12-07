@@ -279,6 +279,12 @@
             </template>
           </div>
         </a-form-item>
+        <a-form-item v-if="createModal.creationMode === 'idea'" label="联网查资料">
+          <a-switch v-model:checked="createModal.webResearch" />
+          <div class="hint">
+            开启后先用搜索类 MCP 按你的想法搜一次实时资料，再让策划师据此定卡，适合点名近期热点、新事件的选题；需要先在「模型与集成 → MCP 服务」配好并测通搜索服务，否则创建会被拒绝。
+          </div>
+        </a-form-item>
         <a-form-item v-if="createModal.creationMode === 'idea'" label="成片目标时长（可选）">
           <a-input-number
             v-model:value="createModal.durationS"
@@ -532,6 +538,7 @@ const createModal = reactive<{
   creationMode: VideoCreationMode
   templateMaterialId: number | null
   longTake: boolean
+  webResearch: boolean
   faceStrength: number
   consentConfirmed: boolean
   idea: string
@@ -548,6 +555,7 @@ const createModal = reactive<{
   creationMode: 'idea',
   templateMaterialId: null,
   longTake: true,
+  webResearch: false,
   faceStrength: 0.8,
   consentConfirmed: false,
   idea: '',
@@ -678,6 +686,7 @@ function openCreate() {
   createModal.creationMode = 'idea'
   createModal.templateMaterialId = null
   createModal.longTake = true
+  createModal.webResearch = false
   createModal.faceStrength = 0.8
   createModal.consentConfirmed = false
   createModal.idea = ''
@@ -875,7 +884,12 @@ async function onCreate() {
             },
           }
         : isIdea
-          ? { params: { long_take: createModal.longTake } }
+          ? {
+              params: {
+                long_take: createModal.longTake,
+                web_research: createModal.webResearch,
+              },
+            }
           : {}),
       ...(isFaceSwap
         ? {

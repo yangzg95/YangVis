@@ -1159,6 +1159,7 @@
               <span class="muted">{{ step.label }}</span>
               <span class="job-step">
                 <a-tag :color="runStatusColor(step.status)">{{ runStatusText(step.status) }}</a-tag>
+                <a-tag v-if="step.reused" color="blue">复用上次</a-tag>
                 {{ step.elapsed }}
               </span>
             </div>
@@ -1741,6 +1742,7 @@ const scriptSteps = computed(() =>
     key: step.key,
     label: SCRIPT_STEP_LABELS[step.key] ?? step.key,
     status: step.status,
+    reused: step.reused === true,
     elapsed: scriptElapsedText(step),
   })),
 )
